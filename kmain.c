@@ -66,7 +66,7 @@ bool kinit(uint32_t magic, uint32_t info_addr) {
     if(ata_init(true)) {
         ata_block_dev.sector_count = ata_sector_count;   /* IDENTIFY 容量 */
         vfs_register_device(&ata_block_dev);
-        fs_ready = vfs_mount("/", "/dev/ata0");
+        fs_ready = vfs_mount("/", "/dev/ata0") == 0;
     }
 
     /* 从盘（若有）：注册为 /dev/ata1，不自动挂载 */

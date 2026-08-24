@@ -6,6 +6,7 @@
 
 #include "../include/driver/vga.h"
 #include "../include/lib/string.h"
+#include "../include/lib/errno.h"
 #include "../include/fs/vfs.h"
 #include "../include/fs/probe.h"
 #include <stdint.h>
@@ -30,9 +31,10 @@ bool vfs_register_device(const block_dev_t* dev) {
     return true;
 }
 
-/* 挂载：dev_name 匹配已注册设备 → fat_mount → 占槽位 */
-bool vfs_mount(const char* point, const char* dev_name) {
-    if (!point || !dev_name) return false;
+/* 挂载：成功返回 0，失败返回负 errno（-ENODEV 未知设备 / -ENOTSUP 非 FAT /
+ * -EBUSY 表满 / -EIO 无 FAT 文件系统 / -EINVAL 参数） */
+int vfs_mount(const char* point, const char* dev_name) {
+    if (!point || !dev_name) return -EINVAL;
 
     /* 按名字找已注册设备 */
     const block_dev_t* dev = NULL;
@@ -43,7 +45,7 @@ bool vfs_mount(const char* point, const char* dev_name) {
         vga_write("[VFS] Mount failed: unknown device '");
         vga_write(dev_name);
         vga_write("'\n");
-        return false;
+        return -ENODEV;
     }
 
     /* 找空槽；mount_point 相同则重挂 */
@@ -62,7 +64,7 @@ bool vfs_mount(const char* point, const char* dev_name) {
     }
     if (!slot) {
         vga_write("[VFS] Mount table full.\n");
-        return false;
+        return -EBUSY;
     }
 
     /* 挂载点拷贝进内核缓冲（见 mount_point_storage 注释） */
@@ -78,32 +80,33 @@ bool vfs_mount(const char* point, const char* dev_name) {
         vga_write("': ");
         vga_write(probe_fs_name(fs_type));
         vga_write(" (only FAT12/16/32)\n");
-        return false;
+        return -ENOTSUP;
     }
 
     if (!fat_mount(&slot->fs, dev)) {
         vga_write("[VFS] Mount failed: no FAT filesystem on '");
         vga_write(dev_name);
         vga_write("'\n");
-        return false;
+        return -EIO;
     }
     slot->mount_point = mount_point_storage[idx];
     slot->dev = dev;
     slot->mounted = true;
-    return true;
+    return 0;
 }
 
-/* 卸载：按挂载点找槽，仅标记未挂载（fat 无卸载逻辑，无需释放） */
-bool vfs_umount(const char* point) {
-    if (!point) return false;
+/* 卸载：按挂载点找槽，仅标记未挂载（fat 无卸载逻辑，无需释放）；
+ * 成功返回 0，未挂载该点返回 -EINVAL */
+int vfs_umount(const char* point) {
+    if (!point) return -EINVAL;
     for (uint32_t i = 0; i < VFS_MAX_MOUNTS; i++) {
         if (mounts[i].mounted && mounts[i].mount_point &&
             strcmp(mounts[i].mount_point, point) == 0) {
             mounts[i].mounted = false;
-            return true;
+            return 0;
         }
     }
-    return false;
+    return -EINVAL;
 }
 
 /* 路径解析（关键语义）：

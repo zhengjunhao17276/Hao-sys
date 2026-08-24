@@ -747,6 +747,26 @@ static void cmd_uptime(const char* args) { (void)args;
     print_num((int)sec);
     putchar('\n');
 }
+/* errno_msg - syscall 失败码（负 errno）→ 错误描述；与内核 include/lib/errno.h 一致 */
+static const char* errno_msg(int r) {
+    switch (-r) {
+    case 1:  return "Operation not permitted";
+    case 2:  return "No such file or directory";
+    case 5:  return "I/O error";
+    case 13: return "Permission denied";
+    case 14: return "Bad address";
+    case 16: return "Device or resource busy";
+    case 17: return "File exists";
+    case 19: return "No such device";
+    case 20: return "Not a directory";
+    case 22: return "Invalid argument";
+    case 28: return "No space left on device";
+    case 39: return "Directory not empty";
+    case 95: return "Operation not supported";
+    default: return "Error";
+    }
+}
+
 static void cmd_save(const char* args) {
     /* 第一个词是文件名，其余是内容 */
     char fname[32];
@@ -762,14 +782,19 @@ static void cmd_save(const char* args) {
     }
     char abs[64];
     resolve_path(fname, abs, sizeof(abs));
-    if (write_file(abs, content, (unsigned int)strlen(content)) == 0) {
+    int r = write_file(abs, content, (unsigned int)strlen(content));
+    if (r == 0) {
         write("Saved ");
         write(fname);
         write(" (");
         print_num((int)strlen(content));
         write(" bytes)\n");
     } else {
-        write("Save failed (no space).\n");
+        write("save: ");
+        write(fname);
+        write(": ");
+        write(errno_msg(r));
+        putchar('\n');
     }
 }
 
@@ -785,12 +810,17 @@ static void cmd_mkdir(const char* args) {
     }
     char abs[64];
     resolve_path(path, abs, sizeof(abs));
-    if (mkdir_sys(abs) == 0) {
+    int r = mkdir_sys(abs);
+    if (r == 0) {
         write("Created directory ");
         write(path);
         write("\n");
     } else {
-        write("mkdir failed (exists / bad path / no space).\n");
+        write("mkdir: ");
+        write(path);
+        write(": ");
+        write(errno_msg(r));
+        putchar('\n');
     }
 }
 
@@ -818,8 +848,10 @@ static void cmd_cd(const char* args) {
     struct dirent ents[4];
     int n = list_dir(abs, ents, 4);
     if (n < 0) {
-        write("cd: no such directory: ");
+        write("cd: ");
         write(path);
+        write(": ");
+        write(errno_msg(n));
         putchar('\n');
         return;
     }
@@ -870,7 +902,11 @@ static void cmd_ls(const char* args) {
     struct dirent ents[64];
     int n = list_dir(abs, ents, 64);
     if (n < 0) {
-        write("Directory not found.\n");
+        write("ls: ");
+        write(path[0] ? path : cwd);
+        write(": ");
+        write(errno_msg(n));
+        putchar('\n');
         return;
     }
 
@@ -956,8 +992,9 @@ static void cmd_setuid(const char* args) {
     unsigned int uid = 0;
     const char* a = args;
     while (*a >= '0' && *a <= '9') { uid = uid * 10 + (*a - '0'); a++; }
-    if (setuid_sys(uid) == 0) write("ok\n");
-    else write("setuid failed\n");
+    int r = setuid_sys(uid);
+    if (r == 0) write("ok\n");
+    else { write("setuid: "); write(errno_msg(r)); putchar('\n'); }
 }
 
 /* cmd_setgid - 切换组 */
@@ -965,8 +1002,9 @@ static void cmd_setgid(const char* args) {
     unsigned int gid = 0;
     const char* a = args;
     while (*a >= '0' && *a <= '9') { gid = gid * 10 + (*a - '0'); a++; }
-    if (setgid_sys(gid) == 0) write("ok\n");
-    else write("setgid failed\n");
+    int r = setgid_sys(gid);
+    if (r == 0) write("ok\n");
+    else { write("setgid: "); write(errno_msg(r)); putchar('\n'); }
 }
 
 /* 八进制解析："644" → 0644 */
@@ -990,8 +1028,9 @@ static void cmd_chmod(const char* args) {
     path[i] = '\0';
     char abs[64];
     resolve_path(path, abs, sizeof(abs));
-    if (chmod_sys(abs, mode) == 0) write("ok\n");
-    else write("chmod failed\n");
+    int r = chmod_sys(abs, mode);
+    if (r == 0) write("ok\n");
+    else { write("chmod: "); write(path); write(": "); write(errno_msg(r)); putchar('\n'); }
 }
 
 /* cmd_chown - chown <uid> <file>（gid 保持不变） */
@@ -1008,8 +1047,9 @@ static void cmd_chown(const char* args) {
     path[i] = '\0';
     char abs[64];
     resolve_path(path, abs, sizeof(abs));
-    if (chown_sys(abs, uid, 0xFFFF) == 0) write("ok\n");
-    else write("chown failed\n");
+    int r = chown_sys(abs, uid, 0xFFFF);
+    if (r == 0) write("ok\n");
+    else { write("chown: "); write(path); write(": "); write(errno_msg(r)); putchar('\n'); }
 }
 
 /* cmd_stat - stat <file>：打印 mode/uid/gid/size */
@@ -1022,7 +1062,8 @@ static void cmd_stat(const char* args) {
     char abs[64];
     resolve_path(path, abs, sizeof(abs));
     struct stat_info st;
-    if (stat_sys(abs, &st) != 0) { write("stat failed\n"); return; }
+    int r = stat_sys(abs, &st);
+    if (r != 0) { write("stat: "); write(path); write(": "); write(errno_msg(r)); putchar('\n'); return; }
     char ms[11];
     mode_string(st.mode, ms);
     write(ms);
@@ -1050,14 +1091,19 @@ static void cmd_mount(const char* args) {
         write("Usage: mount <device> <mountpoint>\n");
         return;
     }
-    if (mount_sys(dev, point) == 0) {
+    int r = mount_sys(dev, point);
+    if (r == 0) {
         write("Mounted ");
         write(dev);
         write(" on ");
         write(point);
         write("\n");
     } else {
-        write("Mount failed (unknown device / bad filesystem).\n");
+        write("mount: ");
+        write(dev);
+        write(": ");
+        write(errno_msg(r));
+        putchar('\n');
     }
 }
 
@@ -1072,12 +1118,17 @@ static void cmd_umount(const char* args) {
         write("Usage: umount <mountpoint>\n");
         return;
     }
-    if (umount_sys(point) == 0) {
+    int r = umount_sys(point);
+    if (r == 0) {
         write("Unmounted ");
         write(point);
         write("\n");
     } else {
-        write("Unmount failed (not mounted).\n");
+        write("umount: ");
+        write(point);
+        write(": ");
+        write(errno_msg(r));
+        putchar('\n');
     }
 }
 
@@ -1099,12 +1150,17 @@ static void cmd_rm(const char* args) {
     }
     char abs[64];
     resolve_path(fname, abs, sizeof(abs));
-    if (delete_file(abs) == 0) {
+    int r = delete_file(abs);
+    if (r == 0) {
         write("Deleted ");
         write(fname);
         write("\n");
     } else {
-        write("File not found.\n");
+        write("rm: ");
+        write(fname);
+        write(": ");
+        write(errno_msg(r));
+        putchar('\n');
     }
 }
 
@@ -1124,7 +1180,11 @@ static void cmd_cat(const char* args) {
     char buf[512];
     int n = read_file(abs, buf, sizeof(buf));
     if (n < 0) {
-        write("File not found.\n");
+        write("cat: ");
+        write(fname);
+        write(": ");
+        write(errno_msg(n));
+        putchar('\n');
         return;
     }
     for (int k = 0; k < n; k++) putchar(buf[k]);

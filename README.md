@@ -8,7 +8,7 @@
 - 抢占式多任务：PIT 100Hz 时钟，30ms 时间片，内核/用户态任务混排，TSS 切栈
 - 驱动：PS/2 键鼠、ATA PIO（主盘 + 从盘）、PCI 扫描、UHCI USB（HID 键盘 + Mass Storage）
 - FAT12/16 读写：文件增删、子目录、8.3 短文件名；**文件系统识别**（probe）：FAT/NTFS/exFAT/ext2/3/4/ISO9660/XFS/btrfs 一眼认出，非 FAT 明确拒绝挂载
-- **Linux 权限体系**：uid/gid/euid/egid 任务凭据、文件 mode 落盘（FAT 借用字段）、读/写/父目录写权限检查、root 全放行、stat/chmod/chown
+- **Linux 权限体系**：uid/gid/euid/egid 任务凭据、文件 mode 落盘（FAT 借用字段）、读/写/父目录写权限检查、root 全放行、stat/chmod/chown；文件操作失败返回负 errno，shell 按码报错（No such file / Permission denied / File exists / Directory not empty 等）
 - 用户态 Shell：命令历史、行编辑（←→ 移动光标、行中插入）、**鼠标可用**（点击定位光标、TUI 设置界面）、ls -l 长格式
 - 电源管理：`shutdown` 关机（QEMU 直接退出）、`reboot` 重启
 - 44 个系统调用（int 0x80）

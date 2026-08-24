@@ -339,7 +339,7 @@ void usb_mass_storage_init(void) {
         usb_block_dev.sector_count = msc_sector_count;
         vfs_register_device(&usb_block_dev);
         vga_write("[USB MSC] /dev/usb0 registered, mounting /mnt/usb...\n");
-        if (!vfs_mount("/mnt/usb", "/dev/usb0")) vga_write("[USB MSC] mount /mnt/usb failed\n");
+        if (vfs_mount("/mnt/usb", "/dev/usb0") != 0) vga_write("[USB MSC] mount /mnt/usb failed\n");
     }
 
     vga_write("[USB MSC] Initialization complete.\n");

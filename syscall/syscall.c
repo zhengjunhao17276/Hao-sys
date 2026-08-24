@@ -16,6 +16,7 @@
 #include "../include/proc/task.h"
 #include "../include/driver/rtc.h"
 #include "../include/lib/string.h"
+#include "../include/lib/errno.h"
 #include <stdint.h>
 
 int sys_putchar(char c) {
@@ -175,7 +176,8 @@ static void sys_root_entry(fat_dirent_t* e) {
     e->attributes = 0x10;
 }
 
-/* 单条目权限检查：euid==uid → 属主位，egid==gid → 组位，否则其他位 */
+/* 单条目权限检查：euid==uid → 属主位，egid==gid → 组位，否则其他位；
+ * 返回 0=允许，-EACCES=拒绝 */
 static int sys_check_entry(const fat_dirent_t* e, uint8_t mask) {
     uint16_t mode, uid, gid;
     fat_entry_unix_meta(e, &mode, &uid, &gid);
@@ -187,10 +189,11 @@ static int sys_check_entry(const fat_dirent_t* e, uint8_t mask) {
     else if (egid == gid) shift = 3;
     else shift = 0;
     uint8_t bits = (uint8_t)((mode >> shift) & 7);
-    return (bits & mask) == mask ? 0 : -1;
+    return (bits & mask) == mask ? 0 : -EACCES;
 }
 
-/* 父目录写权限检查（Linux：增删文件都需要父目录写权限） */
+/* 父目录写权限检查（Linux：增删文件都需要父目录写权限）
+ * 返回 0=允许，-ENOENT=父目录不存在，-EACCES=无写权限 */
 static int sys_check_parent_writable(fat_fs_t* fs, const char* sub) {
     char pbuf[64];
     const char* p = sys_parent_sub(sub, pbuf, sizeof(pbuf));
@@ -200,33 +203,35 @@ static int sys_check_parent_writable(fat_fs_t* fs, const char* sub) {
         return sys_check_entry(&root, 2);
     }
     fat_dirent_t pe;
-    if (!fat_find_file(fs, p, &pe)) return -1;
+    if (!fat_find_file(fs, p, &pe)) return -ENOENT;
     return sys_check_entry(&pe, 2);
 }
 
 static int sys_write_file(uint32_t filename, uint32_t data, uint32_t size) {
-    if (!filename || !data) return -1;
-    if (!vmm_is_user_accessible(filename)) return -1;
-    if (size > 65536) return -1;
-    if (!vmm_is_user_accessible(data)) return -1;
-    if (size > 0 && !vmm_is_user_accessible(data + size - 1)) return -1;
+    if (!filename || !data) return -EINVAL;
+    if (!vmm_is_user_accessible(filename)) return -EFAULT;
+    if (size > 65536) return -EINVAL;
+    if (!vmm_is_user_accessible(data)) return -EFAULT;
+    if (size > 0 && !vmm_is_user_accessible(data + size - 1)) return -EFAULT;
 
     const char* sub;
     fat_fs_t* fs = vfs_resolve((const char*)filename, &sub);
-    if (!fs) return -1;
+    if (!fs) return -ENOENT;
 
     /* 权限：已存在 → 需文件写权限；新建 → 需父目录写权限 */
     fat_dirent_t entry;
     bool existed = fat_find_file(fs, sub, &entry);
     uint16_t om = 0, ou = 0, og = 0;
     if (existed) {
-        if (sys_check_entry(&entry, 2) != 0) return -1;
+        int r = sys_check_entry(&entry, 2);
+        if (r != 0) return r;
         fat_entry_unix_meta(&entry, &om, &ou, &og);   /* 覆盖会重建目录项，事后恢复 meta */
     } else {
-        if (sys_check_parent_writable(fs, sub) != 0) return -1;
+        int r = sys_check_parent_writable(fs, sub);
+        if (r != 0) return r;
     }
 
-    if (!fat_write_file(fs, sub, (const void*)data, size)) return -1;
+    if (!fat_write_file(fs, sub, (const void*)data, size)) return -EIO;
 
     /* 新建：默认 0644 + 当前任务属主；覆盖：恢复原 meta */
     uint32_t cuid = current_task ? current_task->uid : 0;
@@ -236,60 +241,83 @@ static int sys_write_file(uint32_t filename, uint32_t data, uint32_t size) {
     return 0;
 }
 
-/* 读文件：文件名/缓冲都在用户页内；返回实际字节数 */
+/* 读文件：文件名/缓冲都在用户页内；返回实际字节数（≥0），失败返回负 errno */
 static int sys_read_file(uint32_t filename, uint32_t buf, uint32_t max_size) {
-    if (!filename || !buf) return -1;
-    if (!vmm_is_user_accessible(filename)) return -1;
-    if (max_size == 0) return -1;
-    if (!vmm_is_user_accessible(buf)) return -1;
-    if (!vmm_is_user_accessible(buf + max_size - 1)) return -1;
+    if (!filename || !buf) return -EINVAL;
+    if (!vmm_is_user_accessible(filename)) return -EFAULT;
+    if (max_size == 0) return -EINVAL;
+    if (!vmm_is_user_accessible(buf)) return -EFAULT;
+    if (!vmm_is_user_accessible(buf + max_size - 1)) return -EFAULT;
 
     const char* sub;
     fat_fs_t* fs = vfs_resolve((const char*)filename, &sub);
-    if (!fs) return -1;
+    if (!fs) return -ENOENT;
     fat_dirent_t entry;
-    if (!fat_find_file(fs, sub, &entry)) return -1;
-    if (sys_check_entry(&entry, 4) != 0) return -1;   /* 读权限 */
+    if (!fat_find_file(fs, sub, &entry)) return -ENOENT;
+    int r = sys_check_entry(&entry, 4);   /* 读权限 */
+    if (r != 0) return r;
     return (int)fat_load_file(fs, &entry, (void*)buf, max_size);
 }
 
 /* 带偏移读文件（分块复制大文件用）：ebx=文件名, ecx=偏移, edx=缓冲, esi=最大长度 */
 static int sys_read_file_off(uint32_t filename, uint32_t offset, uint32_t buf, uint32_t max_size) {
-    if (!filename || !buf) return -1;
-    if (!vmm_is_user_accessible(filename)) return -1;
-    if (max_size == 0) return -1;
-    if (!vmm_is_user_accessible(buf)) return -1;
-    if (!vmm_is_user_accessible(buf + max_size - 1)) return -1;
+    if (!filename || !buf) return -EINVAL;
+    if (!vmm_is_user_accessible(filename)) return -EFAULT;
+    if (max_size == 0) return -EINVAL;
+    if (!vmm_is_user_accessible(buf)) return -EFAULT;
+    if (!vmm_is_user_accessible(buf + max_size - 1)) return -EFAULT;
 
     const char* sub;
     fat_fs_t* fs = vfs_resolve((const char*)filename, &sub);
-    if (!fs) return -1;
+    if (!fs) return -ENOENT;
     fat_dirent_t entry;
-    if (!fat_find_file(fs, sub, &entry)) return -1;
-    if (sys_check_entry(&entry, 4) != 0) return -1;   /* 读权限 */
+    if (!fat_find_file(fs, sub, &entry)) return -ENOENT;
+    int r = sys_check_entry(&entry, 4);   /* 读权限 */
+    if (r != 0) return r;
     return (int)fat_load_file_off(fs, &entry, offset, (void*)buf, max_size);
 }
 
 /* 删除文件/空目录 */
 static int sys_delete_file(uint32_t filename) {
-    if (!filename) return -1;
-    if (!vmm_is_user_accessible(filename)) return -1;
+    if (!filename) return -EINVAL;
+    if (!vmm_is_user_accessible(filename)) return -EFAULT;
     const char* sub;
     fat_fs_t* fs = vfs_resolve((const char*)filename, &sub);
-    if (!fs) return -1;
-    if (sys_check_parent_writable(fs, sub) != 0) return -1;   /* 父目录写权限 */
-    return fat_delete_file(fs, sub) ? 0 : -1;
+    if (!fs) return -ENOENT;
+
+    /* 目标不存在 → ENOENT（先于权限检查，Unix 语义） */
+    fat_dirent_t entry;
+    if (!fat_find_file(fs, sub, &entry)) return -ENOENT;
+
+    /* 目录非空 → ENOTEMPTY */
+    if (entry.attributes & 0x10) {
+        uint32_t dc = fat_open_dir(fs, sub);
+        if (dc != 0xFFFFFFFF) {
+            uint32_t n = fat_read_dir(fs, dc, fs->dir_scan_entries, 128);
+            for (uint32_t i = 0; i < n; i++) {
+                if (fs->dir_scan_entries[i].name[0] == 0x2E) continue;   /* 跳过 . .. */
+                return -ENOTEMPTY;
+            }
+        }
+    }
+
+    int r = sys_check_parent_writable(fs, sub);   /* 父目录写权限 */
+    if (r != 0) return r;
+    return fat_delete_file(fs, sub) ? 0 : -EIO;
 }
 
 /* 创建子目录 */
 static int sys_mkdir(uint32_t path) {
-    if (!path) return -1;
-    if (!vmm_is_user_accessible(path)) return -1;
+    if (!path) return -EINVAL;
+    if (!vmm_is_user_accessible(path)) return -EFAULT;
     const char* sub;
     fat_fs_t* fs = vfs_resolve((const char*)path, &sub);
-    if (!fs) return -1;
-    if (sys_check_parent_writable(fs, sub) != 0) return -1;   /* 父目录写权限 */
-    if (!fat_mkdir(fs, sub)) return -1;
+    if (!fs) return -ENOENT;
+    fat_dirent_t entry;
+    if (fat_find_file(fs, sub, &entry)) return -EEXIST;   /* 已存在 */
+    int r = sys_check_parent_writable(fs, sub);   /* 父目录写权限 */
+    if (r != 0) return r;
+    if (!fat_mkdir(fs, sub)) return -EIO;
     /* 新目录：默认 0755 + 当前任务属主 */
     uint32_t cuid = current_task ? current_task->uid : 0;
     uint32_t cgid = current_task ? current_task->gid : 0;
@@ -324,24 +352,24 @@ static int sys_getegid(void) { return current_task ? (int)current_task->egid : 0
 
 /* setuid：root 任意设（uid+euid）；非 root 只能把 euid 设回真实 uid */
 static int sys_setuid(uint32_t uid) {
-    if (!current_task) return -1;
+    if (!current_task) return -EPERM;
     if (current_task->euid == 0) { current_task->uid = current_task->euid = uid; return 0; }
     if (uid == current_task->uid) { current_task->euid = uid; return 0; }
-    return -1;
+    return -EPERM;
 }
 
 static int sys_setgid(uint32_t gid) {
-    if (!current_task) return -1;
+    if (!current_task) return -EPERM;
     if (current_task->euid == 0) { current_task->gid = current_task->egid = gid; return 0; }
     if (gid == current_task->gid) { current_task->egid = gid; return 0; }
-    return -1;
+    return -EPERM;
 }
 
 /* ---- stat / chmod / chown ---- */
 static int sys_stat(uint32_t path, uint32_t buf) {
-    if (!path || !buf) return -1;
-    if (!vmm_is_user_accessible(path)) return -1;
-    if (!vmm_is_user_accessible(buf) || !vmm_is_user_accessible(buf + 15)) return -1;
+    if (!path || !buf) return -EINVAL;
+    if (!vmm_is_user_accessible(path)) return -EFAULT;
+    if (!vmm_is_user_accessible(buf) || !vmm_is_user_accessible(buf + 15)) return -EFAULT;
 
     const char* p = (const char*)path;
     stat_info_t st;
@@ -357,9 +385,9 @@ static int sys_stat(uint32_t path, uint32_t buf) {
 
     const char* sub;
     fat_fs_t* fs = vfs_resolve(p, &sub);
-    if (!fs) return -1;
+    if (!fs) return -ENOENT;
     fat_dirent_t entry;
-    if (!fat_find_file(fs, sub, &entry)) return -1;
+    if (!fat_find_file(fs, sub, &entry)) return -ENOENT;
     fat_entry_unix_meta(&entry, &st.mode, &st.uid, &st.gid);
     st.size = entry.file_size;
     memcpy((void*)buf, &st, sizeof(st));
@@ -368,49 +396,49 @@ static int sys_stat(uint32_t path, uint32_t buf) {
 
 /* chmod：仅属主或 root；只改权限位（r/w/x + suid/sgid/sticky），类型位保持 */
 static int sys_chmod(uint32_t path, uint32_t mode) {
-    if (!path) return -1;
-    if (!vmm_is_user_accessible(path)) return -1;
+    if (!path) return -EINVAL;
+    if (!vmm_is_user_accessible(path)) return -EFAULT;
     const char* sub;
     fat_fs_t* fs = vfs_resolve((const char*)path, &sub);
-    if (!fs) return -1;
+    if (!fs) return -ENOENT;
     fat_dirent_t entry;
-    if (!fat_find_file(fs, sub, &entry)) return -1;
+    if (!fat_find_file(fs, sub, &entry)) return -ENOENT;
 
     uint16_t m, u, g;
     fat_entry_unix_meta(&entry, &m, &u, &g);
     uint32_t euid = current_task ? current_task->euid : 0;
-    if (euid != 0 && euid != u) return -1;   /* 非属主非 root */
+    if (euid != 0 && euid != u) return -EPERM;   /* 非属主非 root */
 
     uint16_t newmode = (uint16_t)((m & S_IFMT) | (mode & 07777));
-    return fat_set_file_meta(fs, sub, newmode, u, g) ? 0 : -1;
+    return fat_set_file_meta(fs, sub, newmode, u, g) ? 0 : -EIO;
 }
 
 /* chown：仅 root；uid/gid=0xFFFF 表示保持原值 */
 static int sys_chown(uint32_t path, uint32_t uid, uint32_t gid) {
-    if (!path) return -1;
-    if (!vmm_is_user_accessible(path)) return -1;
-    if (!current_task || current_task->euid != 0) return -1;
+    if (!path) return -EINVAL;
+    if (!vmm_is_user_accessible(path)) return -EFAULT;
+    if (!current_task || current_task->euid != 0) return -EPERM;
 
     const char* sub;
     fat_fs_t* fs = vfs_resolve((const char*)path, &sub);
-    if (!fs) return -1;
+    if (!fs) return -ENOENT;
     fat_dirent_t entry;
-    if (!fat_find_file(fs, sub, &entry)) return -1;
+    if (!fat_find_file(fs, sub, &entry)) return -ENOENT;
 
     uint16_t m, u, g;
     fat_entry_unix_meta(&entry, &m, &u, &g);
     if (uid != 0xFFFF) u = (uint16_t)uid;
     if (gid != 0xFFFF) g = (uint16_t)gid;
-    return fat_set_file_meta(fs, sub, m, u, g) ? 0 : -1;
+    return fat_set_file_meta(fs, sub, m, u, g) ? 0 : -EIO;
 }
 
 /* 列目录：fat_dirent_t 数组写入用户缓冲（path 可为 NULL=根）
  * ⚠️ /dev 是虚拟设备目录（devfs）：不落 FAT，直接枚举已注册设备 */
 static int sys_list(uint32_t path, uint32_t buf, uint32_t max) {
-    if (!buf || max == 0) return -1;
-    if (path && !vmm_is_user_accessible(path)) return -1;
-    if (!vmm_is_user_accessible(buf)) return -1;
-    if (!vmm_is_user_accessible(buf + (max - 1) * 32)) return -1;
+    if (!buf || max == 0) return -EINVAL;
+    if (path && !vmm_is_user_accessible(path)) return -EFAULT;
+    if (!vmm_is_user_accessible(buf)) return -EFAULT;
+    if (!vmm_is_user_accessible(buf + (max - 1) * 32)) return -EFAULT;
 
     const char* p = path ? (const char*)path : NULL;
     /* /dev 虚拟目录：大小写不敏感匹配 → 枚举设备 */
@@ -428,19 +456,21 @@ static int sys_list(uint32_t path, uint32_t buf, uint32_t max) {
 
     const char* sub;
     fat_fs_t* fs = vfs_resolve(p, &sub);
-    if (!fs) return -1;
+    if (!fs) return -ENOENT;
     /* 读目录权限检查（root 绕过；虚拟目录已提前返回） */
     if (sub && sub[0]) {
         fat_dirent_t de;
-        if (!fat_find_file(fs, sub, &de)) return -1;
-        if (sys_check_entry(&de, 4) != 0) return -1;
+        if (!fat_find_file(fs, sub, &de)) return -ENOENT;
+        int r = sys_check_entry(&de, 4);
+        if (r != 0) return r;
     } else {
         fat_dirent_t root;
         sys_root_entry(&root);
-        if (sys_check_entry(&root, 4) != 0) return -1;
+        int r = sys_check_entry(&root, 4);
+        if (r != 0) return r;
     }
     uint32_t dir_cluster = fat_open_dir(fs, sub);
-    if (dir_cluster == 0xFFFFFFFF) return -1;
+    if (dir_cluster == 0xFFFFFFFF) return -ENOTDIR;
     int n = (int)fat_read_dir(fs, dir_cluster, (fat_dirent_t*)buf, max);
 
     /* 根目录：追加虚拟目录项 DEV、MNT（系统挂载出来的，不在硬盘上） */
@@ -520,18 +550,18 @@ static int sys_usb_info(void) {
 
 /* 挂载设备（ebx=设备名, ecx=挂载点） */
 static int sys_mount(uint32_t dev_name, uint32_t point) {
-    if (!current_task || current_task->euid != 0) return -1;   /* 仅 root 可挂载 */
-    if (!dev_name || !point) return -1;
-    if (!vmm_is_user_accessible(dev_name) || !vmm_is_user_accessible(point)) return -1;
-    return vfs_mount((const char*)point, (const char*)dev_name) ? 0 : -1;
+    if (!current_task || current_task->euid != 0) return -EPERM;   /* 仅 root 可挂载 */
+    if (!dev_name || !point) return -EINVAL;
+    if (!vmm_is_user_accessible(dev_name) || !vmm_is_user_accessible(point)) return -EFAULT;
+    return vfs_mount((const char*)point, (const char*)dev_name);
 }
 
 /* 卸载（ebx=挂载点） */
 static int sys_umount(uint32_t point) {
-    if (!current_task || current_task->euid != 0) return -1;   /* 仅 root 可卸载 */
-    if (!point) return -1;
-    if (!vmm_is_user_accessible(point)) return -1;
-    return vfs_umount((const char*)point) ? 0 : -1;
+    if (!current_task || current_task->euid != 0) return -EPERM;   /* 仅 root 可卸载 */
+    if (!point) return -EINVAL;
+    if (!vmm_is_user_accessible(point)) return -EFAULT;
+    return vfs_umount((const char*)point);
 }
 
 /* 打印设备/挂载表（内核态 vga 输出） */
