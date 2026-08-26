@@ -16,7 +16,11 @@
 
 /* 已扫描总线标记（最多 256 条总线） */
 static bool scanned_buses[256];
-static uint32_t pci_device_count = 0;   /* 枚举到的设备数（保留计数，供将来使用） */
+
+/* 枚举结果设备表（驱动按类别码查询用） */
+#define PCI_MAX_DEVICES 32
+static pci_device_t pci_devices[PCI_MAX_DEVICES];
+static uint32_t pci_device_count = 0;
 
 /* 前向声明 */
 static void pci_scan_bus(int bus);
@@ -45,13 +49,23 @@ void pci_write_config(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, u
 
 /* 扫一个功能：VID=0xFFFF 即空位；桥设备（06/04）读 0x18 次总线号递归下沉 */
 static void scan_function(uint8_t bus, uint8_t slot, uint8_t func) {
-    uint32_t vid = pci_read_config(bus, slot, func, 0) & 0xFFFF;   /* VID = 存在性判据 */
+    uint32_t vid_did = pci_read_config(bus, slot, func, 0);
+    uint32_t vid = vid_did & 0xFFFF;                    /* VID = 存在性判据 */
     if (vid == 0xFFFF) return;
-    pci_device_count++;
 
     uint32_t class_rev = pci_read_config(bus, slot, func, 0x08);
     uint8_t class = (class_rev >> 24) & 0xFF;
     uint8_t subclass = (class_rev >> 16) & 0xFF;
+
+    /* 登记到设备表（驱动查询用） */
+    if (pci_device_count < PCI_MAX_DEVICES) {
+        pci_device_t* d = &pci_devices[pci_device_count];
+        d->vendor_id  = vid;
+        d->device_id  = (vid_did >> 16) & 0xFFFF;
+        d->bus = bus; d->slot = slot; d->func = func;
+        d->class_code = class; d->subclass = subclass;
+        pci_device_count++;
+    }
 
     if (class == 0x06 && subclass == 0x04) {
         /* 桥：读 0x18 的次总线号（bit 8-15） */
@@ -97,4 +111,27 @@ void pci_init(void) {
 /* pci_init 的别名 */
 void pci_scan(void) {
     pci_init();
+}
+
+/* ---- 枚举结果查询（驱动注册框架用） ---- */
+
+/* 枚举到的设备数 */
+uint32_t pci_get_device_count(void) {
+    return pci_device_count;
+}
+
+/* 取第 i 个设备（i 越界返回 NULL） */
+const pci_device_t* pci_get_device(uint32_t i) {
+    return (i < pci_device_count) ? &pci_devices[i] : NULL;
+}
+
+/* 按类别码找第一个匹配设备，返回索引；无匹配返回 -1 */
+int pci_find_device(uint8_t class_code, uint8_t subclass) {
+    for (uint32_t i = 0; i < pci_device_count; i++) {
+        if (pci_devices[i].class_code == class_code &&
+            pci_devices[i].subclass == subclass) {
+            return (int)i;
+        }
+    }
+    return -1;
 }

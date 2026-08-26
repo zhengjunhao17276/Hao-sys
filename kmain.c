@@ -1,7 +1,8 @@
 /*
  * kmain.c - 内核 C 入口（start.asm 的 _start 调用）
- * 初始化顺序：VGA → PMM → VMM → IDT/PIC → PIT → PCI → USB →
- * 键盘/鼠标 → ATA/FAT → 任务；每步依赖前一步，顺序不能乱。
+ * 初始化顺序：VGA → PMM → VMM → IDT/PIC → PCI → 驱动表
+ * （pit → usb → keyboard → mouse → ata）→ VFS → 任务；
+ * 每步依赖前一步，顺序不能乱。
  */
 
 #include <stdint.h>
@@ -11,15 +12,11 @@
 #include "./include/driver/block_dev.h"
 #include "./include/syscall/idt.h"
 #include "./include/driver/pic.h"
-#include "./include/driver/keyboard.h"
-#include "./include/driver/mouse.h"
 #include "./include/driver/ata.h"
 #include "./include/driver/pci.h"
-#include "./include/driver/usb.h"
-#include "./include/driver/speaker.h"
+#include "./include/driver/driver.h"
 #include "./include/syscall/syscall.h"
-#include "./include/driver/rtc.h"
-#include "./include/driver/pit.h"
+#include "./include/driver/speaker.h"
 #include "./include/mm/pmm.h"
 #include "./include/mm/vmm.h"
 #include "./include/proc/task.h"
@@ -49,20 +46,13 @@ bool kinit(uint32_t magic, uint32_t info_addr) {
     idt_init();
     pic_init();
 
-    /* PIT 100Hz 抢占时钟：须在 PIC 重映射（IRQ0→0x20）之后
-     * 初始化，并取消 IRQ0 屏蔽。 */
-    pit_init(100);
-    pic_mask_irq(0, false);
-
     pci_init();
 
-    usb_init();
-
-    keyboard_init();
-    mouse_init();
+    /* 驱动表统一初始化：pit → usb → keyboard → mouse → ata */
+    driver_init_all();
 
     bool fs_ready = false;
-    if(ata_init(true)) {
+    if (ata_sector_count > 0) {          /* ata 驱动已探测填充 */
         ata_block_dev.sector_count = ata_sector_count;   /* IDENTIFY 容量 */
         vfs_register_device(&ata_block_dev);
         fs_ready = vfs_mount("/", "/dev/ata0") == 0;
@@ -73,12 +63,6 @@ bool kinit(uint32_t magic, uint32_t info_addr) {
         ata_slave_block_dev.sector_count = ata_slave_sector_count;
         vfs_register_device(&ata_slave_block_dev);
     }
-
-
-
-
-
-
 
     task_init();
 

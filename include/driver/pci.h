@@ -30,4 +30,15 @@ uint32_t pci_read_config(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset
 /* 写配置空间寄存器（BAR、中断线等） */
 void pci_write_config(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint32_t val);
 
+/* ---- 枚举结果查询（驱动注册框架用） ---- */
+
+/* 枚举到的设备数 */
+uint32_t pci_get_device_count(void);
+
+/* 取第 i 个设备（i 越界返回 NULL） */
+const pci_device_t* pci_get_device(uint32_t i);
+
+/* 按类别码找第一个匹配设备，返回索引；无匹配返回 -1 */
+int pci_find_device(uint8_t class_code, uint8_t subclass);
+
 #endif

@@ -14,7 +14,7 @@ ASMFLAGS = -f elf32
 LDFLAGS  = -T linker.ld -m elf_i386
 
 OBJS = start.o isr_asm.o kmain.o vga.o pic.o keyboard.o mouse.o speaker.o \
-       ata.o pci.o usb_controller.o usb_hid.o usb_mass_storage.o \
+       ata.o pci.o driver.o usb_controller.o usb_hid.o usb_mass_storage.o \
        idt.o syscall.o pmm.o vmm.o task.o switch.o user_enter.o string.o fat.o vfs.o rtc.o pit.o probe.o
 
 SHELL_SRC  = user/shell.c
