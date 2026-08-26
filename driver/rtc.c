@@ -115,6 +115,15 @@ uint8_t rtc_get_day(void)     { return rtc_get_field(RTC_DAY); }
 uint8_t rtc_get_month(void)   { return rtc_get_field(RTC_MONTH); }
 uint8_t rtc_get_year(void)    { return rtc_get_field(RTC_YEAR); }
 
+/* 整组读取（防跨字段撕裂），填充解析后的 6 字段 */
+bool rtc_get_time(rtc_time_t* t) {
+    uint8_t v[6];
+    if (!t || !rtc_read_all(v)) return false;
+    t->sec = v[0]; t->min = v[1]; t->hour = v[2];
+    t->day = v[3]; t->month = v[4]; t->year = v[5];
+    return true;
+}
+
 /* 打包时间：(时<<16)|(分<<8)|秒（整组读取防撕裂） */
 uint32_t rtc_get_time_packed(void) {
     uint8_t t[6];

@@ -370,7 +370,8 @@ static int sys_setgid(uint32_t gid) {
 static int sys_stat(uint32_t path, uint32_t buf) {
     if (!path || !buf) return -EINVAL;
     if (!vmm_is_user_accessible(path)) return -EFAULT;
-    if (!vmm_is_user_accessible(buf) || !vmm_is_user_accessible(buf + 19)) return -EFAULT;
+    /* stat_info_t 实际 16 字节（3×u16 + 对齐 2 + 2×u32）；buf+15 即末字节 */
+    if (!vmm_is_user_accessible(buf) || !vmm_is_user_accessible(buf + 15)) return -EFAULT;
 
     const char* p = (const char*)path;
     stat_info_t st;

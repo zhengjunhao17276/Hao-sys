@@ -55,7 +55,7 @@
 #define SYS_POWEROFF   47  /* 关机（不返回） */
 #define SYS_REBOOT     48  /* 重启（不返回） */
 
-/* stat 结果（SYS_STAT 写入，20 字节；用户态镜像同名结构） */
+/* stat 结果（SYS_STAT 写入，16 字节；用户态镜像同名结构） */
 typedef struct {
     uint16_t mode;      /* 类型位 + suid/sgid/sticky + rwxrwxrwx */
     uint16_t uid;

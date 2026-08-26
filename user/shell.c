@@ -48,7 +48,7 @@
 #define SYS_POWEROFF   47  /* 关机（不返回） */
 #define SYS_REBOOT     48  /* 重启（不返回） */
 
-/* stat 结果（与内核 stat_info_t 一致，20 字节） */
+/* stat 结果（与内核 stat_info_t 一致，16 字节） */
 struct stat_info {
     unsigned short mode;
     unsigned short uid;

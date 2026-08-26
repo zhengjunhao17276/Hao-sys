@@ -528,12 +528,15 @@ static int64_t fat_days_from_civil(int y, unsigned m, unsigned d) {
 typedef struct { uint16_t time; uint16_t date; } fat_dirent_time_t;
 
 static fat_dirent_time_t fat_now_dirent_time(void) {
-    uint8_t h = rtc_get_hours(),  m = rtc_get_minutes(), s = rtc_get_seconds();
-    uint8_t d = rtc_get_day(),    mo = rtc_get_month(), y = rtc_get_year();
-    fat_dirent_time_t t;
-    t.time = (uint16_t)((h << 11) | (m << 5) | (s / 2));
-    t.date = (uint16_t)(((y + 2000 - 1980) << 9) | (mo << 5) | d);
-    return t;
+    rtc_time_t t;
+    if (!rtc_get_time(&t)) {   /* 整组读取：防跨字段撕裂（6 个 getter 组合可能跨秒） */
+        fat_dirent_time_t zero = { 0, 0 };
+        return zero;
+    }
+    fat_dirent_time_t r;
+    r.time = (uint16_t)((t.hour << 11) | (t.min << 5) | (t.sec / 2));
+    r.date = (uint16_t)(((t.year + 2000 - 1980) << 9) | (t.month << 5) | t.day);
+    return r;
 }
 
 /* 目录项最后修改时间 → epoch 秒（FAT date/time 解码） */

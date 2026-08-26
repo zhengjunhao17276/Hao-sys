@@ -16,6 +16,18 @@ uint8_t rtc_get_day(void);       /* 日 1~31 */
 uint8_t rtc_get_month(void);     /* 月 1~12 */
 uint8_t rtc_get_year(void);      /* 年（两位数，如 26） */
 
+/* 整组读取（一次读齐，防跨字段撕裂）：解析后的二进制值，
+ * 小时已转 24 小时制。返回 true=成功。组合字段用这个，别用 6 个 getter。 */
+typedef struct {
+    uint8_t sec;    /* 0~59 */
+    uint8_t min;    /* 0~59 */
+    uint8_t hour;   /* 0~23 */
+    uint8_t day;    /* 1~31 */
+    uint8_t month;  /* 1~12 */
+    uint8_t year;   /* 两位数，如 26 */
+} rtc_time_t;
+bool rtc_get_time(rtc_time_t* t);
+
 /* 打包时间：(时<<16)|(分<<8)|秒 */
 uint32_t rtc_get_time_packed(void);
 
