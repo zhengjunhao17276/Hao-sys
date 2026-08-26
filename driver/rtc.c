@@ -19,6 +19,7 @@
 #define RTC_DAY     0x07
 #define RTC_MONTH   0x08
 #define RTC_YEAR    0x09
+#define RTC_CENTURY 0x32   /* 世纪寄存器（两位 BCD，如 20；部分 BIOS 无此寄存器） */
 
 /* 读 CMOS 寄存器：期间屏蔽 NMI，读完恢复 */
 static uint8_t rtc_read_reg(uint8_t reg) {
@@ -40,6 +41,34 @@ static uint8_t bcd_to_bin(uint8_t v) {
     return (uint8_t)((v & 0x0F) + ((v >> 4) * 10));
 }
 
+/* 一次性读取全部时间寄存器（防跨字段撕裂）。
+ * 撕裂风险：UIP 等待只保证单次读安全，逐个读 6 个寄存器可能跨过
+ * RTC 每秒更新边界（~2ms 窗口），读到“秒已进位、分/时未进位”的混合值。
+ * 整组读法：等 UIP=0 → 连续读 6 个寄存器（6 次 inb 远小于窗口，
+ * 正常不会被打断）→ 复查 UIP，若更新已开始则本次作废重试。
+ * 返回 true=成功；out 按 {秒,分,时,日,月,年} 存原始 BCD 值。 */
+static bool rtc_read_all(uint8_t out[6]) {
+    for (int attempt = 0; attempt < 3; attempt++) {
+        for (int i = 0; i < 10000; i++) {          /* 等 UIP 清除 */
+            outb(CMOS_ADDR, 0x0A | 0x80);
+            if (!(inb(CMOS_DATA) & 0x80)) break;
+        }
+        static const uint8_t regs[6] = { RTC_SECONDS, RTC_MINUTES, RTC_HOURS,
+                                         RTC_DAY, RTC_MONTH, RTC_YEAR };
+        for (int i = 0; i < 6; i++) {
+            outb(CMOS_ADDR, regs[i] | 0x80);
+            out[i] = inb(CMOS_DATA);
+        }
+        outb(CMOS_ADDR, 0x0A | 0x80);               /* 复查 UIP */
+        if (!(inb(CMOS_DATA) & 0x80)) {
+            outb(CMOS_ADDR, 0x00);                  /* 恢复 NMI */
+            return true;
+        }
+    }
+    outb(CMOS_ADDR, 0x00);
+    return false;
+}
+
 uint8_t rtc_get_seconds(void) { return bcd_to_bin(rtc_read_reg(RTC_SECONDS)); }
 uint8_t rtc_get_minutes(void) { return bcd_to_bin(rtc_read_reg(RTC_MINUTES)); }
 uint8_t rtc_get_hours(void)   { return bcd_to_bin(rtc_read_reg(RTC_HOURS)); }
@@ -47,22 +76,24 @@ uint8_t rtc_get_day(void)     { return bcd_to_bin(rtc_read_reg(RTC_DAY)); }
 uint8_t rtc_get_month(void)   { return bcd_to_bin(rtc_read_reg(RTC_MONTH)); }
 uint8_t rtc_get_year(void)    { return bcd_to_bin(rtc_read_reg(RTC_YEAR)); }
 
-/* 打包时间：(时<<16)|(分<<8)|秒 */
+/* 打包时间：(时<<16)|(分<<8)|秒（整组读取防撕裂） */
 uint32_t rtc_get_time_packed(void) {
-    return ((uint32_t)rtc_get_hours() << 16)
-         | ((uint32_t)rtc_get_minutes() << 8)
-         | (uint32_t)rtc_get_seconds();
+    uint8_t t[6];
+    if (!rtc_read_all(t)) return 0;
+    return ((uint32_t)bcd_to_bin(t[2]) << 16)
+         | ((uint32_t)bcd_to_bin(t[1]) << 8)
+         | (uint32_t)bcd_to_bin(t[0]);
 }
 
-/* 打包日期：(年-2000)<<16 | 月<<8 | 日 */
+/* 打包日期：(年-2000)<<16 | 月<<8 | 日（整组读取防撕裂）
+ * ⚠️ 两位数年份本身就是“年-2000”（如 26 即 2026），直接放高 16 位，
+ * 不能再减 2000（会 uint32 下溢成 0xF84A → shell 显示 2074）。 */
 uint32_t rtc_get_date_packed(void) {
-    /* ⚠️ 修复：rtc_get_year() 返回两位数年份（如 26，即“年-2000”）。
-     * 旧代码写 (year - 2000) 会得到 26-2000 = -1974 → uint32 下溢，
-     * 高 16 位变成 0xF84A，shell 取 &0xFF 得 0x4A=74 → 显示 2074。
-     * 正确做法：两位数年份本身就是“年-2000”，直接放高 16 位。 */
-    return ((uint32_t)rtc_get_year() << 16)
-         | ((uint32_t)rtc_get_month() << 8)
-         | (uint32_t)rtc_get_day();
+    uint8_t t[6];
+    if (!rtc_read_all(t)) return 0;
+    return ((uint32_t)bcd_to_bin(t[5]) << 16)
+         | ((uint32_t)bcd_to_bin(t[4]) << 8)
+         | (uint32_t)bcd_to_bin(t[3]);
 }
 
 /* 公历 → 1970-01-01 起的天数（Howard Hinnant 算法），换算 epoch 用 */
@@ -85,14 +116,20 @@ void rtc_init(void) {
     boot_epoch_set = true;
 }
 
-/* 当前 RTC 时间 → epoch 秒 */
+/* 当前 RTC 时间 → epoch 秒（整组读取防撕裂） */
 uint32_t rtc_get_epoch(void) {
-    /* rtc_get_year() 返回两位数年份（如 26），需补全世纪 */
-    uint32_t d = days_from_civil(2000 + rtc_get_year(), rtc_get_month(), rtc_get_day());
+    uint8_t t[6];
+    if (!rtc_read_all(t)) return 0;
+    uint32_t year = bcd_to_bin(t[5]);
+    /* 世纪：优先用寄存器 0x32（有效值 19~21），否则回退 2000+两位数年份 */
+    uint32_t full_year = 2000 + year;
+    uint8_t century = bcd_to_bin(rtc_read_reg(RTC_CENTURY));
+    if (century >= 19 && century <= 21) full_year = (uint32_t)century * 100 + year;
+    uint32_t d = days_from_civil(full_year, bcd_to_bin(t[4]), bcd_to_bin(t[3]));
     return d * 86400u
-         + (uint32_t)rtc_get_hours() * 3600u
-         + (uint32_t)rtc_get_minutes() * 60u
-         + (uint32_t)rtc_get_seconds();
+         + (uint32_t)bcd_to_bin(t[2]) * 3600u
+         + (uint32_t)bcd_to_bin(t[1]) * 60u
+         + (uint32_t)bcd_to_bin(t[0]);
 }
 
 /* 自开机秒数（首次调用时记录开机时刻）；RTC 是唯一时间源，秒级精度 */
