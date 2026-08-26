@@ -48,12 +48,13 @@
 #define SYS_POWEROFF   47  /* 关机（不返回） */
 #define SYS_REBOOT     48  /* 重启（不返回） */
 
-/* stat 结果（与内核 stat_info_t 一致，16 字节） */
+/* stat 结果（与内核 stat_info_t 一致，20 字节） */
 struct stat_info {
     unsigned short mode;
     unsigned short uid;
     unsigned short gid;
     unsigned int size;
+    unsigned int mtime;   /* 最后修改时间（epoch 秒；无时间戳为 0） */
 };
 
 /* Linux 权限位（与内核一致） */
@@ -719,6 +720,38 @@ static void cmd_time(const char* args) { (void)args;
     putchar('\n');
 }
 
+/* epoch 秒 → 公历日期（Howard Hinnant civil_from_days 逆算法，纯 32 位） */
+static void epoch_to_date(unsigned int epoch, int* y, int* mo, int* d) {
+    int z = (int)(epoch / 86400) + 719468;
+    int era = (z >= 0 ? z : z - 146096) / 146097;
+    unsigned int doe = (unsigned int)(z - era * 146097);
+    unsigned int yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int yy = (int)yoe + era * 400;
+    unsigned int doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    unsigned int mp = (5 * doy + 2) / 153;
+    *d = (int)(doy - (153 * mp + 2) / 5 + 1);
+    *mo = (int)(mp + (mp < 10 ? 3 : -9));
+    *y = yy + (*mo <= 2);
+}
+
+/* 打印 mtime 为 YYYY-MM-DD HH:MM（0 = 无时间戳，显示 ---- -- -- --:--） */
+static void print_mtime(unsigned int mtime) {
+    if (mtime == 0) { write("---- -- -- --:--"); return; }
+    int y, mo, d;
+    epoch_to_date(mtime, &y, &mo, &d);
+    unsigned int h = (mtime / 3600) % 24;
+    unsigned int mi = (mtime / 60) % 60;
+    print_num(y); putchar('-');
+    if (mo < 10) putchar('0');
+    print_num(mo); putchar('-');
+    if (d < 10) putchar('0');
+    print_num(d); putchar(' ');
+    if (h < 10) putchar('0');
+    print_num((int)h); putchar(':');
+    if (mi < 10) putchar('0');
+    print_num((int)mi);
+}
+
 /* cmd_busy - 用户态忙循环（验证抢占式调度）
  * 不调系统调用（避免内核态 IF=0 屏蔽 IRQ0）；运行中应被 PIT
  * 抢占切到 demo 任务，屏幕出现 demo tick 即抢占生效的证据。 */
@@ -943,7 +976,8 @@ static void cmd_ls(const char* args) {
             unsigned short m = (ents[k].attributes & 0x10) ? (S_IFDIR | 0755) : (S_IFREG | 0644);
             unsigned short u = 0, g = 0;
             unsigned int sz = ents[k].file_size;
-            if (stat_sys(full, &st) == 0) { m = st.mode; u = st.uid; g = st.gid; sz = st.size; }
+            unsigned int mt = 0;
+            if (stat_sys(full, &st) == 0) { m = st.mode; u = st.uid; g = st.gid; sz = st.size; mt = st.mtime; }
             char ms[11];
             mode_string(m, ms);
             write(ms);
@@ -953,6 +987,8 @@ static void cmd_ls(const char* args) {
             print_num((int)g);
             write(" ");
             print_num((int)sz);
+            write(" ");
+            print_mtime(mt);
             write(" ");
             write(disp);
             write("\n");
@@ -1073,6 +1109,8 @@ static void cmd_stat(const char* args) {
     print_num((int)st.gid);
     write(" size=");
     print_num((int)st.size);
+    write(" mtime=");
+    print_mtime(st.mtime);
     write("\n");
 }
 

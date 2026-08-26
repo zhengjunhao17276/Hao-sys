@@ -55,12 +55,13 @@
 #define SYS_POWEROFF   47  /* 关机（不返回） */
 #define SYS_REBOOT     48  /* 重启（不返回） */
 
-/* stat 结果（SYS_STAT 写入，16 字节；用户态镜像同名结构） */
+/* stat 结果（SYS_STAT 写入，20 字节；用户态镜像同名结构） */
 typedef struct {
     uint16_t mode;      /* 类型位 + suid/sgid/sticky + rwxrwxrwx */
     uint16_t uid;
     uint16_t gid;
     uint32_t size;
+    uint32_t mtime;     /* 最后修改时间（epoch 秒；无时间戳时为 0） */
 } stat_info_t;
 
 /*

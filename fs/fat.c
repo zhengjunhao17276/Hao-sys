@@ -9,6 +9,7 @@
 #include "../include/driver/vga.h"
 #include "../include/lib/string.h"
 #include "../include/fs/fat.h"
+#include "../include/driver/rtc.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include "../include/driver/irqlock.h"
@@ -512,6 +513,46 @@ bool fat_find_file(fat_fs_t* fs, const char* filename, fat_dirent_t* out_entry) 
     return true;
 }
 
+/* 公历 → 1970-01-01 起的天数（Howard Hinnant 算法，与 rtc.c 同源） */
+static int64_t fat_days_from_civil(int y, unsigned m, unsigned d) {
+    y -= (int)(m <= 2);
+    int era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return (int64_t)era * 146097 + (int64_t)doe - 719468;
+}
+
+/* 当前 RTC 时间 → FAT 目录项 date/time 字段（写入用）
+ * 返回结构体避免取 packed 成员地址（非对齐指针风险）。 */
+typedef struct { uint16_t time; uint16_t date; } fat_dirent_time_t;
+
+static fat_dirent_time_t fat_now_dirent_time(void) {
+    uint8_t h = rtc_get_hours(),  m = rtc_get_minutes(), s = rtc_get_seconds();
+    uint8_t d = rtc_get_day(),    mo = rtc_get_month(), y = rtc_get_year();
+    fat_dirent_time_t t;
+    t.time = (uint16_t)((h << 11) | (m << 5) | (s / 2));
+    t.date = (uint16_t)(((y + 2000 - 1980) << 9) | (mo << 5) | d);
+    return t;
+}
+
+/* 目录项最后修改时间 → epoch 秒（FAT date/time 解码） */
+uint32_t fat_entry_mtime(const fat_dirent_t* e) {
+    if (!e) return 0;
+    uint16_t d = e->last_write_date, t = e->last_write_time;
+    if (d == 0 && t == 0) return 0;   /* 旧条目/未写时间戳 */
+    unsigned year  = 1980 + ((d >> 9) & 0x7F);
+    unsigned month = (d >> 5) & 0x0F;
+    unsigned day   = d & 0x1F;
+    unsigned hour  = (t >> 11) & 0x1F;
+    unsigned min   = (t >> 5) & 0x3F;
+    unsigned sec   = (t & 0x1F) * 2;
+    if (month < 1 || month > 12 || day < 1 || day > 31) return 0;
+    if (hour > 23 || min > 59 || sec > 59) return 0;
+    return (uint32_t)(fat_days_from_civil(year, month, day) * 86400
+                    + hour * 3600 + min * 60 + sec);
+}
+
 /* ---- Linux 权限 meta：目录项借用字段的读写 ---- */
 
 void fat_entry_unix_meta(const fat_dirent_t* e, uint16_t* mode, uint16_t* uid, uint16_t* gid) {
@@ -796,8 +837,7 @@ static bool fat_write_file_impl(fat_fs_t* fs, const char* filename, const void* 
     e->creation_date = 0;
     e->last_access_date = 0;
     e->cluster_high = (uint16_t)((first_cluster >> 16) & 0xFFFF);
-    e->last_write_time = 0;
-    e->last_write_date = 0;
+    { fat_dirent_time_t t = fat_now_dirent_time(); e->last_write_time = t.time; e->last_write_date = t.date; }  /* 修改时间戳 */
     e->cluster_low = (uint16_t)(first_cluster & 0xFFFF);
     e->file_size = size;
     if (!fat_dev_write(fs, entry_sector, fs->sector_buffer)) return false;
@@ -887,8 +927,7 @@ static bool fat_mkdir_impl(fat_fs_t* fs, const char* path) {
     e->creation_date = 0;
     e->last_access_date = 0;
     e->cluster_high = (uint16_t)((new_cluster >> 16) & 0xFFFF);
-    e->last_write_time = 0;
-    e->last_write_date = 0;
+    { fat_dirent_time_t t = fat_now_dirent_time(); e->last_write_time = t.time; e->last_write_date = t.date; }  /* 创建时间戳 */
     e->cluster_low = (uint16_t)(new_cluster & 0xFFFF);
     e->file_size = 0;                      /* 目录大小为 0 */
     if (!fat_dev_write(fs, entry_sector, fs->sector_buffer)) { fat_free_chain(fs, new_cluster); return false; }

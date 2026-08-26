@@ -369,7 +369,7 @@ static int sys_setgid(uint32_t gid) {
 static int sys_stat(uint32_t path, uint32_t buf) {
     if (!path || !buf) return -EINVAL;
     if (!vmm_is_user_accessible(path)) return -EFAULT;
-    if (!vmm_is_user_accessible(buf) || !vmm_is_user_accessible(buf + 15)) return -EFAULT;
+    if (!vmm_is_user_accessible(buf) || !vmm_is_user_accessible(buf + 19)) return -EFAULT;
 
     const char* p = (const char*)path;
     stat_info_t st;
@@ -378,7 +378,7 @@ static int sys_stat(uint32_t path, uint32_t buf) {
     if (p[0] == '/' &&
         (((p[1]=='d'||p[1]=='D') && (p[2]=='e'||p[2]=='E') && (p[3]=='v'||p[3]=='V') && p[4]=='\0') ||
          ((p[1]=='m'||p[1]=='M') && (p[2]=='n'||p[2]=='N') && (p[3]=='t'||p[3]=='T') && p[4]=='\0'))) {
-        st.mode = S_IFDIR | 0755; st.uid = 0; st.gid = 0; st.size = 0;
+        st.mode = S_IFDIR | 0755; st.uid = 0; st.gid = 0; st.size = 0; st.mtime = 0;
         memcpy((void*)buf, &st, sizeof(st));
         return 0;
     }
@@ -390,6 +390,7 @@ static int sys_stat(uint32_t path, uint32_t buf) {
     if (!fat_find_file(fs, sub, &entry)) return -ENOENT;
     fat_entry_unix_meta(&entry, &st.mode, &st.uid, &st.gid);
     st.size = entry.file_size;
+    st.mtime = fat_entry_mtime(&entry);
     memcpy((void*)buf, &st, sizeof(st));
     return 0;
 }

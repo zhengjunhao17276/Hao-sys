@@ -83,7 +83,8 @@ typedef struct __attribute__((packed)) {
  *   offset 16-17 (creation_date)      = uid（小端）
  *   offset 18-19 (last_access_date)   = gid（小端）
  * 默认 meta：目录 0755、文件 0644，uid=gid=0。
- * ⚠️ 将来实现目录项时间戳时需迁移（换字段或独立 xattr）。 */
+ * ⚠️ 借用的字段意味着 creation/access 时间戳暂不可用；
+ * 将来若需完整时间戳，meta 需迁移（换字段或独立 xattr）。 */
 #define FAT_META_MAGIC 0x58
 
 /* Linux 风格权限位（与 POSIX 数值一致） */
@@ -139,6 +140,9 @@ uint32_t fat_read_root_dir(fat_fs_t* fs, fat_dirent_t* entries, uint32_t max_ent
 
 /* 按 8.3 名查找文件（大小写不敏感），找到填 out_entry 并返回 true */
 bool fat_find_file(fat_fs_t* fs, const char* filename, fat_dirent_t* out_entry);
+
+/* 目录项最后修改时间 → epoch 秒（FAT date/time 解码；全 0 或非法返回 0） */
+uint32_t fat_entry_mtime(const fat_dirent_t* e);
 
 /* 沿簇链读文件到 buffer，最多 max_size 字节；返回实际读到的字节数 */
 uint32_t fat_load_file(fat_fs_t* fs, const fat_dirent_t* entry, void* buffer, uint32_t max_size);
