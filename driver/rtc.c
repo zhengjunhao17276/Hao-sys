@@ -1,6 +1,7 @@
 /*
  * rtc.c - CMOS RTC 实时时钟驱动（端口 0x70/0x71）
- * 时间以 BCD 存储；读寄存器前要屏蔽 NMI（0x70 bit7），防读到撕裂值。
+ * 时间默认以 BCD 存储（寄存器 B bit2 可切二进制模式，两者都支持）；
+ * 读寄存器前要屏蔽 NMI（0x70 bit7），防读到撕裂值。
  */
 
 #include "../include/driver/rtc.h"
@@ -20,6 +21,11 @@
 #define RTC_MONTH   0x08
 #define RTC_YEAR    0x09
 #define RTC_CENTURY 0x32   /* 世纪寄存器（两位 BCD，如 20；部分 BIOS 无此寄存器） */
+#define RTC_REG_B   0x0B   /* 状态/模式寄存器 B */
+
+/* 寄存器 B 模式位 */
+#define RTC_B_DM   0x04   /* Data Mode：0=BCD，1=二进制 */
+#define RTC_B_24H  0x02   /* 0=12 小时制，1=24 小时制 */
 
 /* 读 CMOS 寄存器：期间屏蔽 NMI，读完恢复 */
 static uint8_t rtc_read_reg(uint8_t reg) {
@@ -41,12 +47,36 @@ static uint8_t bcd_to_bin(uint8_t v) {
     return (uint8_t)((v & 0x0F) + ((v >> 4) * 10));
 }
 
+/* 原始时间寄存器值 → 数值：二进制模式（B bit2=1）下值即二进制，否则 BCD */
+static uint8_t rtc_decode(uint8_t raw, bool binary_mode) {
+    return binary_mode ? raw : bcd_to_bin(raw);
+}
+
+/* 小时寄存器解析：12 小时制（B bit1=0）下 bit7 是 PM 标志，值域 1~12
+ * 需转 24 小时制（12AM→0，PM→+12）。BCD/二进制由 binary_mode 决定。 */
+static uint8_t rtc_decode_hour(uint8_t raw, bool binary_mode, bool hour24) {
+    uint8_t h = rtc_decode(raw & 0x7F, binary_mode);   /* 去掉 PM 位 */
+    if (hour24) return h;
+    if (raw & 0x80) return (h == 12) ? 12 : (uint8_t)(h + 12);   /* PM */
+    return (h == 12) ? 0 : h;                                     /* AM */
+}
+
+/* 单字段读取：先读寄存器 B 确定模式，再解析目标寄存器 */
+static uint8_t rtc_get_field(uint8_t reg) {
+    uint8_t b = rtc_read_reg(RTC_REG_B);
+    bool bin = b & RTC_B_DM;
+    uint8_t raw = rtc_read_reg(reg);
+    if (reg == RTC_HOURS) return rtc_decode_hour(raw, bin, b & RTC_B_24H);
+    return rtc_decode(raw, bin);
+}
+
 /* 一次性读取全部时间寄存器（防跨字段撕裂）。
  * 撕裂风险：UIP 等待只保证单次读安全，逐个读 6 个寄存器可能跨过
  * RTC 每秒更新边界（~2ms 窗口），读到“秒已进位、分/时未进位”的混合值。
  * 整组读法：等 UIP=0 → 连续读 6 个寄存器（6 次 inb 远小于窗口，
  * 正常不会被打断）→ 复查 UIP，若更新已开始则本次作废重试。
- * 返回 true=成功；out 按 {秒,分,时,日,月,年} 存原始 BCD 值。 */
+ * 返回 true=成功；out 按 {秒,分,时,日,月,年} 存**解析后**的二进制值
+ * （自动处理 BCD/二进制模式与 12/24 小时制）。 */
 static bool rtc_read_all(uint8_t out[6]) {
     for (int attempt = 0; attempt < 3; attempt++) {
         for (int i = 0; i < 10000; i++) {          /* 等 UIP 清除 */
@@ -61,6 +91,15 @@ static bool rtc_read_all(uint8_t out[6]) {
         }
         outb(CMOS_ADDR, 0x0A | 0x80);               /* 复查 UIP */
         if (!(inb(CMOS_DATA) & 0x80)) {
+            uint8_t b = rtc_read_reg(RTC_REG_B);     /* 模式位不在更新窗口内 */
+            bool bin = b & RTC_B_DM;
+            bool h24 = b & RTC_B_24H;
+            out[0] = rtc_decode(out[0], bin);
+            out[1] = rtc_decode(out[1], bin);
+            out[2] = rtc_decode_hour(out[2], bin, h24);
+            out[3] = rtc_decode(out[3], bin);
+            out[4] = rtc_decode(out[4], bin);
+            out[5] = rtc_decode(out[5], bin);
             outb(CMOS_ADDR, 0x00);                  /* 恢复 NMI */
             return true;
         }
@@ -69,20 +108,20 @@ static bool rtc_read_all(uint8_t out[6]) {
     return false;
 }
 
-uint8_t rtc_get_seconds(void) { return bcd_to_bin(rtc_read_reg(RTC_SECONDS)); }
-uint8_t rtc_get_minutes(void) { return bcd_to_bin(rtc_read_reg(RTC_MINUTES)); }
-uint8_t rtc_get_hours(void)   { return bcd_to_bin(rtc_read_reg(RTC_HOURS)); }
-uint8_t rtc_get_day(void)     { return bcd_to_bin(rtc_read_reg(RTC_DAY)); }
-uint8_t rtc_get_month(void)   { return bcd_to_bin(rtc_read_reg(RTC_MONTH)); }
-uint8_t rtc_get_year(void)    { return bcd_to_bin(rtc_read_reg(RTC_YEAR)); }
+uint8_t rtc_get_seconds(void) { return rtc_get_field(RTC_SECONDS); }
+uint8_t rtc_get_minutes(void) { return rtc_get_field(RTC_MINUTES); }
+uint8_t rtc_get_hours(void)   { return rtc_get_field(RTC_HOURS); }
+uint8_t rtc_get_day(void)     { return rtc_get_field(RTC_DAY); }
+uint8_t rtc_get_month(void)   { return rtc_get_field(RTC_MONTH); }
+uint8_t rtc_get_year(void)    { return rtc_get_field(RTC_YEAR); }
 
 /* 打包时间：(时<<16)|(分<<8)|秒（整组读取防撕裂） */
 uint32_t rtc_get_time_packed(void) {
     uint8_t t[6];
     if (!rtc_read_all(t)) return 0;
-    return ((uint32_t)bcd_to_bin(t[2]) << 16)
-         | ((uint32_t)bcd_to_bin(t[1]) << 8)
-         | (uint32_t)bcd_to_bin(t[0]);
+    return ((uint32_t)t[2] << 16)
+         | ((uint32_t)t[1] << 8)
+         | (uint32_t)t[0];
 }
 
 /* 打包日期：(年-2000)<<16 | 月<<8 | 日（整组读取防撕裂）
@@ -91,9 +130,9 @@ uint32_t rtc_get_time_packed(void) {
 uint32_t rtc_get_date_packed(void) {
     uint8_t t[6];
     if (!rtc_read_all(t)) return 0;
-    return ((uint32_t)bcd_to_bin(t[5]) << 16)
-         | ((uint32_t)bcd_to_bin(t[4]) << 8)
-         | (uint32_t)bcd_to_bin(t[3]);
+    return ((uint32_t)t[5] << 16)
+         | ((uint32_t)t[4] << 8)
+         | (uint32_t)t[3];
 }
 
 /* 公历 → 1970-01-01 起的天数（Howard Hinnant 算法），换算 epoch 用 */
@@ -110,14 +149,14 @@ static int64_t days_from_civil(int y, unsigned m, unsigned d) {
 uint32_t rtc_get_epoch(void) {
     uint8_t t[6];
     if (!rtc_read_all(t)) return 0;
-    uint32_t year = bcd_to_bin(t[5]);
+    uint32_t year = t[5];
     /* 世纪：优先用寄存器 0x32（有效值 19~21），否则回退 2000+两位数年份 */
     uint32_t full_year = 2000 + year;
-    uint8_t century = bcd_to_bin(rtc_read_reg(RTC_CENTURY));
+    uint8_t century = rtc_get_field(RTC_CENTURY);
     if (century >= 19 && century <= 21) full_year = (uint32_t)century * 100 + year;
-    uint32_t d = days_from_civil(full_year, bcd_to_bin(t[4]), bcd_to_bin(t[3]));
+    uint32_t d = days_from_civil(full_year, t[4], t[3]);
     return d * 86400u
-         + (uint32_t)bcd_to_bin(t[2]) * 3600u
-         + (uint32_t)bcd_to_bin(t[1]) * 60u
-         + (uint32_t)bcd_to_bin(t[0]);
+         + (uint32_t)t[2] * 3600u
+         + (uint32_t)t[1] * 60u
+         + (uint32_t)t[0];
 }
