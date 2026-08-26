@@ -14,7 +14,12 @@
 /* 开机以来的 tick 计数 */
 static volatile uint32_t pit_ticks = 0;
 
+/* pit_init 实际配置的频率（uptime 换算用） */
+static uint32_t pit_hz = 0;
+
 void pit_init(uint32_t freq_hz) {
+    pit_hz = freq_hz;
+
     /* 计数初值 = 时钟频率 1193182Hz / 目标频率 */
     uint32_t divisor = 1193182 / freq_hz;
     if (divisor < 2) divisor = 2;          /* 上限 ~596KHz */
@@ -28,6 +33,12 @@ void pit_init(uint32_t freq_hz) {
 
 uint32_t pit_get_ticks(void) {
     return pit_ticks;
+}
+
+/* 自开机秒数：tick 计数 / 实际频率。单调递增，不受 RTC 时间修改影响
+ * （旧实现用 RTC 差值，改时间会跳变甚至 uint32 下溢）。 */
+uint32_t pit_get_uptime_sec(void) {
+    return (pit_hz ? pit_get_ticks() / pit_hz : 0);
 }
 
 void pit_tick_handler(int from_user) {

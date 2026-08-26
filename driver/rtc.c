@@ -106,16 +106,6 @@ static int64_t days_from_civil(int y, unsigned m, unsigned d) {
     return (int64_t)era * 146097 + (int64_t)doe - 719468;
 }
 
-/* 开机时刻的 epoch 秒（rtc_init 时记录） */
-static uint32_t boot_epoch = 0;
-static bool boot_epoch_set = false;
-
-/* 记录开机时刻（开机早期调一次），供 rtc_get_uptime() 使用 */
-void rtc_init(void) {
-    boot_epoch = rtc_get_epoch();
-    boot_epoch_set = true;
-}
-
 /* 当前 RTC 时间 → epoch 秒（整组读取防撕裂） */
 uint32_t rtc_get_epoch(void) {
     uint8_t t[6];
@@ -130,13 +120,4 @@ uint32_t rtc_get_epoch(void) {
          + (uint32_t)bcd_to_bin(t[2]) * 3600u
          + (uint32_t)bcd_to_bin(t[1]) * 60u
          + (uint32_t)bcd_to_bin(t[0]);
-}
-
-/* 自开机秒数（首次调用时记录开机时刻）；RTC 是唯一时间源，秒级精度 */
-uint32_t rtc_get_uptime(void) {
-    if (!boot_epoch_set) {
-        boot_epoch = rtc_get_epoch();
-        boot_epoch_set = true;
-    }
-    return rtc_get_epoch() - boot_epoch;
 }

@@ -15,6 +15,7 @@
 #include "../include/fs/vfs.h"
 #include "../include/proc/task.h"
 #include "../include/driver/rtc.h"
+#include "../include/driver/pit.h"
 #include "../include/lib/string.h"
 #include "../include/lib/errno.h"
 #include <stdint.h>
@@ -516,7 +517,7 @@ static int sys_get_date(void) {
 }
 
 static int sys_uptime(void) {
-    return (int)rtc_get_uptime();
+    return (int)pit_get_uptime_sec();   /* PIT 单调时钟，不受 RTC 修改影响 */
 }
 
 /* 打印枚举的 USB 设备列表与 MSC 状态（调试/验证用） */

@@ -58,7 +58,6 @@ bool kinit(uint32_t magic, uint32_t info_addr) {
 
     usb_init();
 
-    rtc_init();   /* 记录开机时刻（uptime 基准） */
     keyboard_init();
     mouse_init();
 

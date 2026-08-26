@@ -22,13 +22,7 @@ uint32_t rtc_get_time_packed(void);
 /* 打包日期：(年-2000)<<16 | 月<<8 | 日 */
 uint32_t rtc_get_date_packed(void);
 
-/* 记录开机时刻（开机早期调一次） */
-void rtc_init(void);
-
 /* 当前时间 → epoch 秒 */
 uint32_t rtc_get_epoch(void);
-
-/* 自开机秒数（首次调用时记录开机时刻） */
-uint32_t rtc_get_uptime(void);
 
 #endif
