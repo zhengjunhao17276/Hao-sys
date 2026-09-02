@@ -56,6 +56,9 @@ ata.o: driver/ata.c
 pci.o: driver/pci.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
+driver.o: driver/driver.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
 usb_controller.o: driver/usb_controller.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
