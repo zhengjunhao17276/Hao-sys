@@ -124,10 +124,13 @@ static char ps2_scancode_to_ascii(uint8_t sc) {
 
 /* IRQ1 中断处理：扫描码入环形缓冲后发 EOI（中断上下文，只能碰 volatile） */
 void keyboard_irq_handler(void) {
-    /* ⚠️ 与 ps2_mouse_irq_handler 同理：getchar 的读空循环（cli 下）
-     * 可能已把 FIFO 清空，此处 inb(0x60) 会读到空 FIFO 垃圾。
-     * 先查 OBF（bit0）再读，避免垃圾扫描码入缓冲。 */
-    if (inb(0x64) & 0x01) {
+    /* ⚠️ 0x60/0x64 键盘鼠标共用，两个坑：
+     * 1) getchar 的排空循环（cli 下）可能已把 FIFO 清空，盲读得垃圾
+     *    ——先查 bit0(OBF) 有数据才读；
+     * 2) 鼠标字节也会置 OBF——再用 bit5(AUX)=0 排除鼠标。
+     * 鼠标字节归 IRQ12，本 handler 只吃键盘。 */
+    uint8_t st = inb(0x64);
+    if ((st & 0x01) && !(st & 0x20)) {
         uint8_t sc = inb(0x60);
         uint16_t next_tail = (ps2_tail + 1) % PS2_BUFFER_SIZE;
         if (next_tail != ps2_head) {
@@ -155,14 +158,16 @@ void keyboard_init(void) {
 
     usb_keyboard_init();
 
-    /* 屏蔽键盘 IRQ，纯轮询读取——避免 IRQ 与轮询竞争 */
-    pic_mask_irq(1, true);
+    /* IRQ1 键盘中断驱动：扫描码由 keyboard_irq_handler 入环形缓冲，
+     * 等待按键时 sti;hlt 由 IRQ1 即时唤醒（不再依赖 PIT 轮询）。
+     * pic_init 已开 IRQ1，这里再兜底确保一次。 */
+    pic_mask_irq(1, false);
 }
 
 
 /* 非阻塞取键：有键立即返回键值（含方向键特殊码 0x01-0x04），无键返回 -1。
- * ⚠️ 键盘 IRQ 被屏蔽（纯轮询模式），ps2_buffer 只有 keyboard_get_char()
- * 的读空循环才填充——本函数直接轮询 0x64/0x60 端口：
+ * 优先取环形缓冲（IRQ1 已填充，也兼容阻塞版排空残留）；缓冲空时兜底直接
+ * 轮询 0x64/0x60 端口：
  *   bit5（AUX）= 鼠标字节 → 喂鼠标解析器（保状态最新）
  *   bit0（OBF）= 键盘字节 → 转 ASCII 返回
  * 一次只处理一个字节（非阻塞，TUI 事件循环每轮调一次）。 */
@@ -257,23 +262,21 @@ char keyboard_get_char(void) {
             if (c) return c;
         }
 
-        /* ⚠️ 架构升级：等待按键改为中断休眠（sti;hlt）——旧实现纯轮询
-         * 忙等 CPU 100%。IRQ1（键盘）把扫描码存入环形缓冲、IRQ12（鼠标）
-         * 喂给鼠标解析器，都能唤醒 HLT。唤醒后检查缓冲。
-         * 注意：本函数运行在 syscall 上下文（IF=0），sti 只在这段
-         * 休眠窗口开中断；IRQ0 在该窗口触发时（from_user=0）现在也会
-         * 调度（内核态抢占已启用）——被抢占时本任务挂起，恢复后继续
-         * 休眠循环，语义不变（任务主动等待，抢占无副作用）。 */
-        while (!(inb(0x64) & 0x21)) {   /* bit0=键盘数据 或 bit5=鼠标数据 */
+        /* 等待按键：sti;hlt 休眠，中断唤醒（不用忙等）。
+         * ⚠️ IRQ1 键盘中断已开启：扫描码由 keyboard_irq_handler 存进环形
+         * 缓冲、随即读走 0x60（OBF 被清）——所以唤醒条件**必须**同时看
+         * 环形缓冲（ps2_head != ps2_tail），只看 0x64 状态位会永远 hlt。
+         * 0x64 状态位保留为兜底（IRQ 未及时投递时）；USB 键盘是轮询型，
+         * 一并作为唤醒条件。IRQ12 鼠标字节喂解析器、IRQ0 时钟也都能唤醒。
+         * 本函数在 syscall 上下文（IF=0），sti 只开这段休眠窗口；期间内核
+         * 态也可被 IRQ0 抢占——任务主动等待，恢复后继续循环，无副作用。 */
+        while (ps2_head == ps2_tail &&
+               !(inb(0x64) & 0x21) &&          /* bit0=键盘 / bit5=鼠标 数据 */
+               !usb_keyboard_has_char()) {
             __asm__ volatile ("sti");
             __asm__ volatile ("hlt");
             __asm__ volatile ("cli");
-            /* 也轮询 USB 键盘（非阻塞） */
             usb_keyboard_poll();
-            if (usb_keyboard_has_char()) {
-                char c = usb_keyboard_get_char();
-                if (c) return c;
-            }
         }
         /* 读空 PS/2 输出缓冲区的所有可用字节。
          *

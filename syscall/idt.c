@@ -101,8 +101,8 @@ void idt_init(void) {
 
     /* ---- 4. 系统调用门（int 0x80）---- */
     /* 0xEE = DPL=3 中断门；进入内核时 CPU 自动清 IF。
-     * ⚠️ keyboard_get_char() 实际是纯轮询（IF=0 下直接排空 PS/2
-     * 状态寄存器），不是 sti;hlt——历史注释与实现不符，已修正。 */
+     * keyboard_get_char() 在 IF=0 下先用 IRQ1 填好的环形缓冲；缓冲空时
+     * 于内部 sti;hlt 窗口等 IRQ1/IRQ12 唤醒（见 keyboard.c）。 */
     idt_set_gate(0x80, (uint32_t)isr80_handler, 0x08, 0xEE);
 
     /* ---- 5. 加载 IDTR ---- */

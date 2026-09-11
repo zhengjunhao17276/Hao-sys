@@ -30,11 +30,20 @@ int sys_getchar(void) {
     return (int)keyboard_get_char();
 }
 
-/* 非阻塞取键：有键立即返回键值，无键返回 -1（TUI 事件循环轮询用）
- * ⚠️ 不用 keyboard_have_key()：键盘 IRQ 被屏蔽（纯轮询模式），
- * 环形缓冲只有阻塞版 get_char 才填充；这里直接轮询端口。 */
+/* 非阻塞取键：有键立即返回键值，无键返回 -1（TUI 事件循环轮询用）。
+ * 环形缓冲由 IRQ1 键盘中断填充，keyboard_get_char_nb 优先取缓冲。 */
 int sys_getkey_nb(void) {
     return (int)keyboard_get_char_nb();
+}
+
+/* 空闲休眠：无输入可处理时 hlt 到下一次中断（PIT/IRQ1/IRQ12），避免用户态
+ * 事件循环（如 readline 轮询键鼠）空转烧 CPU。有键待处理则立即返回不睡，
+ * 免掉一个时钟周期的多余延迟。 */
+int sys_idle(void) {
+    if (!keyboard_have_key()) {
+        __asm__ volatile ("sti; hlt; cli");
+    }
+    return 0;
 }
 
 /* 用户指针必须先验 PAGE_USER，否则恶意程序能骗内核读任意内存。
@@ -783,6 +792,10 @@ void syscall_dispatcher(regs_t *regs) {
             /* 重启：不返回 */
             sys_reboot();
             ret = 0;
+            break;
+
+        case SYS_IDLE:
+            ret = sys_idle();
             break;
 
         default:

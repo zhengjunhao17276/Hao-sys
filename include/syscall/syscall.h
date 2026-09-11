@@ -54,6 +54,7 @@
 #define SYS_CHOWN      46  /* 改属主/组（ebx=路径, ecx=uid, edx=gid；仅 root；0xFFFF=不改） */
 #define SYS_POWEROFF   47  /* 关机（不返回） */
 #define SYS_REBOOT     48  /* 重启（不返回） */
+#define SYS_IDLE       49  /* 空闲休眠：无输入时 hlt 到下次中断（省电） */
 
 /* stat 结果（SYS_STAT 写入，16 字节；用户态镜像同名结构） */
 typedef struct {

@@ -413,10 +413,9 @@ void mouse_init(void) {
     if (ps2_init()) {
         current_backend = BACKEND_PS2;
         mouse_available = true;
-        /* ⚠️ 架构升级：保持 IRQ12 中断模式——键盘等待从纯轮询改为
-         * sti;hlt 休眠后，鼠标数据由 IRQ12 中断喂给解析器（
-         * ps2_mouse_irq_handler），不再需要键盘排空循环代劳。
-         * 键盘 IRQ1 与鼠标 IRQ12 由 PS/2 控制器按来源区分，互不误读。 */
+        /* IRQ12 中断模式：鼠标数据由 ps2_mouse_irq_handler 喂给解析器，
+         * 不依赖键盘排空循环代劳。键盘 IRQ1 与鼠标 IRQ12 由 PS/2 控制器
+         * 按来源（AUX 位）区分，互不误读。 */
         return;
     }
 

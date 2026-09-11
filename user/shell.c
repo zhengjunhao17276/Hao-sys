@@ -47,6 +47,7 @@
 #define SYS_CHOWN      46  /* 改属主（ebx=路径, ecx=uid, edx=gid） */
 #define SYS_POWEROFF   47  /* 关机（不返回） */
 #define SYS_REBOOT     48  /* 重启（不返回） */
+#define SYS_IDLE       49  /* 空闲休眠：hlt 到下次中断，避免事件循环忙转 */
 
 /* stat 结果（与内核 stat_info_t 一致，16 字节） */
 struct stat_info {
@@ -138,6 +139,11 @@ static void reboot_sys(void) {
 /* yield - 通过系统调用让出 CPU（协作式调度测试） */
 static void yield(void) {
     __asm__ volatile ("int $0x80" : : "a"(SYS_YIELD) : "memory");
+}
+
+/* idle - 空闲休眠：无输入可处理时让 CPU hlt 到下次中断（省电/降占用） */
+static void idle(void) {
+    __asm__ volatile ("int $0x80" : : "a"(SYS_IDLE) : "memory");
 }
 
 /* getmouse - 通过系统调用获取鼠标状态 */
@@ -491,8 +497,9 @@ static unsigned int readline(char* buf, unsigned int size) {
         /* ---- 键盘：非阻塞取键 ---- */
         int c = getkey_nb();
         if (c == -1) {
-            /* 无键无点击：让出 CPU（抢占式调度会按时唤醒，不忙转） */
-            yield();
+            /* 无键无点击：hlt 休眠到下一次中断（PIT 唤醒时轮询 USB 鼠标，
+             * 按键由 IRQ1 即时唤醒）——不再 yield 空转烧 CPU */
+            idle();
             continue;
         }
 
@@ -1531,7 +1538,7 @@ void main(void) {
         /* 执行命令 */
         execute(line);
 
-        /* 让出 CPU：触发一次 shell→demo→shell 切换（验证调度器） */
+        /* 让出 CPU（协作式）：无其他就绪任务时调度器直接返回，不再空转 */
         yield();
     }
 }
