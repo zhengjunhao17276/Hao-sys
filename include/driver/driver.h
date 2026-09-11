@@ -1,7 +1,7 @@
 /*
  * driver.h - 驱动注册与统一初始化框架
  * 解决「加驱动要改 kmain」：驱动注册进表，按依赖顺序统一初始化。
- * 注册顺序 = 初始化顺序（依赖在前）：pit → usb → keyboard → mouse → ata。
+ * 注册顺序 = 初始化顺序（依赖在前）：pit → usb → rtc → keyboard → mouse → ata。
  */
 
 #ifndef DRIVER_H

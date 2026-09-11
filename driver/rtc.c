@@ -6,6 +6,8 @@
 
 #include "../include/driver/rtc.h"
 #include "../include/driver/io.h"
+#include "../include/driver/pic.h"
+#include "../include/driver/usb.h"
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -168,4 +170,55 @@ uint32_t rtc_get_epoch(void) {
          + (uint32_t)t[2] * 3600u
          + (uint32_t)t[1] * 60u
          + (uint32_t)t[0];
+}
+
+/* ================= 周期中断：高频输入轮询节拍 ================= */
+
+#define RTC_REG_A  0x0A   /* 速率/更新状态寄存器 */
+#define RTC_REG_C  0x0C   /* 中断标志寄存器（读即清） */
+#define RTC_B_PIE  0x40   /* 周期中断使能（寄存器 B bit6） */
+
+/* 直接读写 CMOS（不做 UIP 等待）：仅用于寄存器 A/B/C——它们不受每秒
+ * 更新窗口撕裂影响。时间寄存器仍走 rtc_read_reg 的 UIP 等待。 */
+static uint8_t rtc_read_raw(uint8_t reg) {
+    outb(CMOS_ADDR, reg | 0x80);   /* 屏蔽 NMI */
+    uint8_t v = inb(CMOS_DATA);
+    outb(CMOS_ADDR, 0x00);         /* 恢复 NMI */
+    return v;
+}
+
+static void rtc_write_raw(uint8_t reg, uint8_t val) {
+    outb(CMOS_ADDR, reg | 0x80);
+    outb(CMOS_DATA, val);
+    outb(CMOS_ADDR, 0x00);
+}
+
+/* 开启 RTC 周期中断并放行 IRQ8。
+ * 动机：USB HID（键鼠）没有可用中断（UHCI 中断路径复杂且 QEMU 无 UHCI，
+ * 无法验证），只能轮询。若把轮询挂在用户态事件循环上（readline 的
+ * yield/idle 节拍），采样率被拉到 100Hz 且依赖用户程序是否在轮询——
+ * 用户态一忙/一睡，USB 键鼠就停摆。这里用 RTC 周期节拍在内核侧搬运
+ * USB 数据、顺便重绘光标，输入采集与用户态彻底解耦。
+ * rate=6 → 32768 >> 5 = 1024Hz（USB HID 设备 bInterval 典型 1~10ms，
+ * 1024Hz 已高于设备上报率，不会丢报）。PS/2 仍走 IRQ1/IRQ12，不依赖此。 */
+void rtc_periodic_init(uint8_t rate) {
+    uint8_t b = rtc_read_raw(RTC_REG_B);
+    rtc_write_raw(RTC_REG_B, (uint8_t)(b | RTC_B_PIE));   /* 周期中断使能 */
+
+    uint8_t a = rtc_read_raw(RTC_REG_A);
+    /* 只改低 4 位 rate select，保留分频器位（4-6）不动 */
+    rtc_write_raw(RTC_REG_A, (uint8_t)((a & 0xF0) | (rate & 0x0F)));
+
+    (void)rtc_read_raw(RTC_REG_C);   /* 清可能已挂起的中断标志 */
+
+    pic_mask_irq(8, false);          /* IRQ8 = RTC 周期中断（从片；级联 IRQ2 已开） */
+}
+
+/* IRQ8 处理：清标志 → 轮询 USB HID → EOI。
+ * ⚠️ 必须先读寄存器 C 清 IRQF，否则 RTC 不再产生新的周期中断。
+ * ⚠️ pic_send_eoi 对 irq>=8 会自动同时补发主片（走 IRQ2 级联）。 */
+void rtc_periodic_handler(void) {
+    (void)rtc_read_raw(RTC_REG_C);
+    usb_poll();                      /* USB 键鼠数据 + 光标重绘（无设备时为空转） */
+    pic_send_eoi(8);
 }

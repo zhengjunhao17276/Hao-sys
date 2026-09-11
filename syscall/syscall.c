@@ -36,12 +36,28 @@ int sys_getkey_nb(void) {
     return (int)keyboard_get_char_nb();
 }
 
-/* 空闲休眠：无输入可处理时 hlt 到下一次中断（PIT/IRQ1/IRQ12），避免用户态
- * 事件循环（如 readline 轮询键鼠）空转烧 CPU。有键待处理则立即返回不睡，
- * 免掉一个时钟周期的多余延迟。 */
+/* 空闲休眠：无输入可处理时在内核里 hlt 循环，直到真的来了输入才返回用户态。
+ * 为什么循环而不是单次 hlt：RTC 输入节拍 1024Hz，若每次中断都醒来，用户态
+ * 事件循环会被拉到 1kHz 空转（实测 ~9% CPU）。这里在内核里消化掉无关中断，
+ * 仅在「有按键」或「鼠标位置/按键变化」时才返回。
+ * 唤醒源：IRQ1/IRQ12（PS/2）、IRQ8（USB 轮询节拍）、IRQ0（时钟）都会跳出
+ * hlt，然后重新检查状态。 */
 int sys_idle(void) {
-    if (!keyboard_have_key()) {
-        __asm__ volatile ("sti; hlt; cli");
+    if (keyboard_have_key()) return 0;
+
+    int lx = 0, ly = 0, lb = 0;
+    mouse_get_packet(&lx, &ly, &lb);
+
+    for (;;) {
+        __asm__ volatile ("sti");
+        __asm__ volatile ("hlt");
+        __asm__ volatile ("cli");
+
+        if (keyboard_have_key()) break;
+
+        int x = 0, y = 0, b = 0;
+        mouse_get_packet(&x, &y, &b);
+        if (x != lx || y != ly || b != lb) break;   /* 鼠标动了/点了 */
     }
     return 0;
 }

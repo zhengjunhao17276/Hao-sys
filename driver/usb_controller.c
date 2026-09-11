@@ -435,6 +435,11 @@ typedef struct {
 static uhci_int_urb_t int_urbs[4];
 static int int_urb_count = 0;   /* 当前中断传输计数 */
 
+/* 有活跃的 HID 中断传输（usb_kbd/mouse 已提交 URB）→ true */
+bool usb_hid_active(void) {
+    return int_urb_count > 0;
+}
+
 static int uhci_interrupt_transfer(usb_hc_t *hc, uint8_t dev_addr,
                                    uint8_t ep, uint8_t *buffer, uint16_t len,
                                    void (*callback)(usb_urb_t *)) {

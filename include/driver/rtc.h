@@ -37,4 +37,12 @@ uint32_t rtc_get_date_packed(void);
 /* 当前时间 → epoch 秒 */
 uint32_t rtc_get_epoch(void);
 
+/* ---- 周期中断（用作高频输入轮询节拍）---- */
+/* 开启 RTC 周期中断并放行 IRQ8。rate 与频率：freq = 32768 >> (rate-1)，
+ * rate=6 → 1024Hz。用于在内核侧搬运 USB HID 数据（USB 无中断可用）。 */
+void rtc_periodic_init(uint8_t rate);
+
+/* IRQ8 处理：清中断标志 → 轮询 USB HID → EOI */
+void rtc_periodic_handler(void);
+
 #endif

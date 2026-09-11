@@ -1,7 +1,8 @@
 ; isr_asm.asm - 异常/IRQ/系统调用处理（NASM 宏批量生成）
 ;
 ; 异常：打印 "EX:XX" 后死循环（异常 = 内核 bug，不应继续执行）
-; IRQ：IRQ1 键盘、IRQ12 鼠标转 C 处理，IRQ7/15 查伪中断，其余直接 EOI
+; IRQ：IRQ1 键盘、IRQ8 RTC 周期（输入轮询节拍）、IRQ12 鼠标转 C 处理，
+;      IRQ7/15 查伪中断，其余直接 EOI
 ; int 0x80：保存全部寄存器后调 syscall_dispatcher
 
 extern keyboard_irq_handler
@@ -9,6 +10,7 @@ extern ps2_mouse_irq_handler
 extern pic_send_eoi
 extern pic_is_in_service
 extern pit_tick_handler
+extern rtc_periodic_handler
 extern syscall_dispatcher
 extern current_task
 
@@ -221,6 +223,9 @@ irq%1_handler:
     %elif %1 == 1
         ; IRQ1 = PS/2 键盘
         call keyboard_irq_handler
+    %elif %1 == 8
+        ; IRQ8 = RTC 周期中断（1024Hz 输入轮询节拍：USB HID + 光标重绘）
+        call rtc_periodic_handler
     %elif %1 == 7
         ; ⚠️ IRQ7 伪中断高发：ISR 位未置位说明是伪中断，
         ; 此时发 EOI 会误清真实中断。

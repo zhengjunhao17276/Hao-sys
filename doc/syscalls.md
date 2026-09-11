@@ -373,7 +373,7 @@ ebx = LBA, ecx = 512B 缓冲
 返回 0
 ```
 
-空闲休眠：无输入待处理时执行 `sti;hlt;cli`，把 CPU 停到下一次中断（PIT/IRQ1/IRQ12），避免用户态事件循环（如 readline 轮询键鼠）空转烧 CPU。有键待处理则立即返回不睡。按键由 IRQ1 即时唤醒、鼠标/轮询型 USB 由 PIT 到期唤醒。
+空闲休眠：无输入待处理时在内核里 `sti;hlt;cli` 循环，直到真的来了输入才返回（不等同于“每个中断都醒”）。避免用户态事件循环（如 readline 轮询键鼠）空转烧 CPU。唤醒源：PS/2 由 IRQ1/IRQ12 即时唤醒，USB 键鼠由 RTC 周期中断（1024Hz）在内核侧轮询后置位。
 
 ### SYS_USB_INFO (27) / SYS_DEVICES (30)
 

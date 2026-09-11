@@ -11,6 +11,7 @@
 #include "../include/driver/keyboard.h"
 #include "../include/driver/mouse.h"
 #include "../include/driver/ata.h"
+#include "../include/driver/rtc.h"
 
 /* ---- 驱动包装：把带参/void 的原始 init 统一成 bool(void) ---- */
 
@@ -27,6 +28,16 @@ static bool usb_drv_init(void) {
     return true;
 }
 
+static bool rtc_drv_init(void) {
+    /* RTC 周期中断 = 1024Hz 高频输入轮询节拍（USB HID 无中断可用，详见
+     * rtc.c）。**只有真的存在 USB HID 时才开**：PS/2 键鼠走 IRQ1/IRQ12
+     * 中断、不需要轮询，没 USB 就白付 1kHz 中断开销。须在 usb 之后。 */
+    if (usb_hid_active()) {
+        rtc_periodic_init(6);
+    }
+    return true;
+}
+
 static bool keyboard_drv_init(void) { keyboard_init(); return true; }
 static bool mouse_drv_init(void)    { mouse_init();    return true; }
 
@@ -40,6 +51,7 @@ static bool ata_drv_init(void) {
 static const driver_t builtin_drivers[] = {
     { "pit",      pit_drv_init },
     { "usb",      usb_drv_init },
+    { "rtc",      rtc_drv_init },
     { "keyboard", keyboard_drv_init },
     { "mouse",    mouse_drv_init },
     { "ata",      ata_drv_init },

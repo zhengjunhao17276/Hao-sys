@@ -6,7 +6,7 @@
 
 - 完整启动链：Multiboot → 保护模式 → VGA → 物理内存 → 分页 → 进用户态（**启动无日志**，出错才打印）
 - 抢占式多任务：PIT 100Hz 时钟，30ms 时间片，内核/用户态任务混排，TSS 切栈
-- 驱动：PS/2 键鼠、ATA PIO（主盘 + 从盘）、PCI 扫描、UHCI USB（HID 键盘 + Mass Storage）
+- 驱动：PS/2 键鼠、ATA PIO（主盘 + 从盘）、PCI 扫描、UHCI USB（HID 键盘 + Mass Storage）、RTC（时钟 + 1024Hz 输入轮询节拍）
 - FAT12/16 读写：文件增删、子目录、8.3 短文件名；**文件系统识别**（probe）：FAT/NTFS/exFAT/ext2/3/4/ISO9660/XFS/btrfs 一眼认出，非 FAT 明确拒绝挂载
 - **Linux 权限体系**：uid/gid/euid/egid 任务凭据、文件 mode 落盘（FAT 借用字段）、读/写/父目录写权限检查、root 全放行、stat/chmod/chown；文件操作失败返回负 errno，shell 按码报错（No such file / Permission denied / File exists / Directory not empty 等）
 - 用户态 Shell：命令历史、行编辑（←→ 移动光标、行中插入）、**鼠标可用**（点击定位光标、TUI 设置界面）、ls -l 长格式
@@ -82,8 +82,8 @@ shutdown  关机    reboot  重启
 - 内核态不抢占（关中断保护共享状态），只有用户态任务被抢占
 - USB 只验证过代码路径——QEMU 没有 UHCI 控制器，真机没测过（DATA toggle、TD 终止位、错误处理还有 4 个待验证点）
 - 用户进程共享内核低 4MB 页表，没有进程隔离
-- PS/2 键鼠走 IRQ1/IRQ12 中断（等键 sti;hlt 休眠、即时唤醒）；USB 键鼠是轮询型，靠 PIT 到期唤醒轮询
-- Shell 事件循环（readline）空闲时调 `SYS_IDLE`（hlt 到中断）而非空转，提示符待机 CPU 占用≈0
+- PS/2 键鼠走 IRQ1/IRQ12 中断（等键 sti;hlt 休眠、即时唤醒）；USB 键鼠无中断，**检测到 USB HID 时**由 RTC 周期中断（1024Hz）在内核侧轮询，采集不再依赖用户态轮询频率
+- Shell 事件循环（readline）空闲时调 `SYS_IDLE`（内核内 hlt 循环，直到真有输入才返回）而非空转，提示符待机 CPU 占用≈0
 - 非 FAT 文件系统只识别不可读写（probe 认得出 NTFS/ext4 等，但挂载被拒）
 - 目录项时间戳未实现（字段借用给 Unix 权限 meta）
 

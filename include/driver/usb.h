@@ -163,6 +163,10 @@ void usb_init(void);                 /* USB 子系统初始化 */
 
 void usb_poll(void);                 /* 轮询处理中断传输完成 */
 
+/* 是否有活跃的 USB HID 中断传输（键盘/鼠标）。用于决定要不要开
+ * RTC 高频输入轮询节拍——没有 USB HID 就不必付这份中断开销。 */
+bool usb_hid_active(void);
+
 /* 设备列表管理 */
 void usb_register_device(usb_device_t *dev);
 usb_device_t* usb_get_device_list(void);
