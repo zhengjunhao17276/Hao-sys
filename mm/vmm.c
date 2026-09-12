@@ -44,6 +44,21 @@ static inline uint32_t pd_index(uint32_t virt) { return virt >> 22; }
 
 static inline uint32_t pt_index(uint32_t virt) { return (virt >> 12) & 0x3FF; }
 
+/* 某张页表是否属于内核（内核目录里出现过的 PT）。
+ * ⚠️ 必须扫描内核目录**全部 1024 个 PDE**，不能用「前 memory/4MB 个」当
+ * 判据：装载器开机时把临时映射窗口（0x20000000）建在内核目录里，留下一个
+ * 高位索引的内核 PDE；只扫低位会把它的 PT 误判为“用户页表”而释放——
+ * 而该 PT 被所有共享内核 PDE 的目录引用，释放后被重新分配 → 跨进程页表
+ * 被踩（实测：spawn 出的子进程入口页 PTE 被写成垃圾 → 入口 #PF）。 */
+static bool is_kernel_pt(uint32_t pt_phys) {
+    pt_phys &= 0xFFFFF000;
+    for (uint32_t k = 0; k < 1024; k++) {
+        if (is_present(kernel_page_directory[k]) &&
+            (kernel_page_directory[k] & 0xFFFFF000) == pt_phys) return true;
+    }
+    return false;
+}
+
 static uint32_t* allocate_pt(void) {
     uint32_t* pt = (uint32_t*)pmm_alloc_page();
     if (pt) {
@@ -135,29 +150,14 @@ uint32_t* vmm_create_directory(void) {
 void vmm_destroy_directory(uint32_t* dir) {
     if (!dir) return;
 
-    /* ⚠️ 修复：所有与内核页目录相同的 PDE 都要跳过（共享页表绝不释放）。
-     * 旧实现只跳过 PDE[0]，会误释放用户目录复制进来的其他内核页表。 */
-    uint32_t kernel_pdes = (uint32_t)(pmm_get_memory_size() / (1024 * 4096)) + 1;
-    if (kernel_pdes > 1024) kernel_pdes = 1024;
-
+    /* ⚠️ 修复：用 is_kernel_pt 判共享内核页表（扫内核目录全部 PDE）。
+     * 旧实现只扫 PDE[0..memory/4MB]，会误释放高位的内核页表（见
+     * is_kernel_pt 注释），导致共享 PT 被重新分配、跨进程页表被踩。 */
     for (uint32_t i = 0; i < 1024; i++) {
-        if (is_present(dir[i])) {
-            /* PDE 高 20 位是页表物理地址 */
-            uint32_t pt_phys = dir[i] & 0xFFFFF000;
-
-            bool is_kernel = false;
-            for (uint32_t k = 0; k < kernel_pdes; k++) {
-                if (is_present(kernel_page_directory[k]) &&
-                    (kernel_page_directory[k] & 0xFFFFF000) == pt_phys) {
-                    is_kernel = true;
-                    break;
-                }
-            }
-            if (is_kernel) continue;
-
-            uint32_t* pt = (uint32_t*)pt_phys;
-            free_pt(pt);
-        }
+        if (!is_present(dir[i])) continue;
+        uint32_t pt_phys = dir[i] & 0xFFFFF000;
+        if (is_kernel_pt(pt_phys)) continue;   /* 共享内核页表，绝不释放 */
+        free_pt((uint32_t*)pt_phys);
     }
 
     /* 释放页目录本身占用的物理页 */
@@ -190,19 +190,10 @@ bool vmm_map_page(uint32_t* dir, uint32_t virt_addr, uint32_t phys_addr, uint32_
 
     } else {
         if (flags & PAGE_USER) {
-            /* ⚠️ 共享内核页表绝不能加 USER 位，否则物理内存对用户态开放 */
+            /* ⚠️ 共享内核页表绝不能加 USER 位，否则物理内存对用户态开放。
+             * 用 is_kernel_pt 判定（扫内核目录全部 PDE）。 */
             uint32_t pt_phys = dir[pd_idx] & 0xFFFFF000;
-            uint32_t kernel_pdes = (uint32_t)(pmm_get_memory_size() / (1024 * 4096)) + 1;
-            if (kernel_pdes > 1024) kernel_pdes = 1024;
-            bool is_kernel = false;
-            for (uint32_t k = 0; k < kernel_pdes; k++) {
-                if (is_present(kernel_page_directory[k]) &&
-                    (kernel_page_directory[k] & 0xFFFFF000) == pt_phys) {
-                    is_kernel = true;
-                    break;
-                }
-            }
-            if (is_kernel) return false;
+            if (is_kernel_pt(pt_phys)) return false;
 
             dir[pd_idx] |= PAGE_USER;
         }
