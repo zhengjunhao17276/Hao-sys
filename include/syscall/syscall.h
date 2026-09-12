@@ -55,6 +55,8 @@
 #define SYS_POWEROFF   47  /* 关机（不返回） */
 #define SYS_REBOOT     48  /* 重启（不返回） */
 #define SYS_IDLE       49  /* 空闲休眠：无输入时 hlt 到下次中断（省电） */
+#define SYS_SPAWN      50  /* 运行新用户程序（ebx=路径）；返回子进程 PID 或负 errno */
+#define SYS_GETPID     51  /* 读当前进程 PID（eax=PID） */
 
 /* stat 结果（SYS_STAT 写入，16 字节；用户态镜像同名结构） */
 typedef struct {

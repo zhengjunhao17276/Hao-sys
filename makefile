@@ -15,15 +15,22 @@ LDFLAGS  = -T linker.ld -m elf_i386
 
 OBJS = start.o isr_asm.o kmain.o vga.o pic.o keyboard.o mouse.o speaker.o \
        ata.o pci.o driver.o usb_controller.o usb_hid.o usb_mass_storage.o \
-       idt.o syscall.o pmm.o vmm.o task.o switch.o user_enter.o string.o fat.o vfs.o rtc.o pit.o probe.o
+       idt.o syscall.o pmm.o vmm.o task.o switch.o user_enter.o string.o fat.o vfs.o rtc.o pit.o probe.o exec.o
 
 SHELL_SRC  = user/shell.c
 SHELL_OBJ  = user/shell.o
 SHELL_ELF  = user/shell.elf
 SHELL_BIN  = user/shell.bin
+
+HELLO_SRC  = user/hello.c
+HELLO_OBJ  = user/hello.o
+HELLO_ELF  = user/hello.elf
+HELLO_BIN  = user/hello.bin
+
+USER_BINS  = $(SHELL_BIN) $(HELLO_BIN)
 DISK_IMG   = disk.img
 
-all: kernel.elf $(SHELL_BIN) $(DISK_IMG)
+all: kernel.elf $(USER_BINS) $(DISK_IMG)
 
 # ---------- 内核规则 ----------
 start.o: start/start.asm
@@ -83,6 +90,9 @@ vmm.o: mm/vmm.c
 task.o: proc/task.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
+exec.o: proc/exec.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
 switch.o: proc/switch.asm
 	$(ASM) $(ASMFLAGS) $< -o $@
 
@@ -125,6 +135,16 @@ $(SHELL_ELF): $(SHELL_OBJ)
 $(SHELL_BIN): $(SHELL_ELF)
 	$(OBJCOPY) -O binary $< $@
 
+# ---------- 第二个用户程序（HELLO.BIN）----------
+$(HELLO_OBJ): $(HELLO_SRC)
+	$(CC) -m32 -ffreestanding -nostdlib -fno-stack-protector -mno-red-zone -O0 -MMD -MP -c $< -o $@
+
+$(HELLO_ELF): $(HELLO_OBJ)
+	$(LD) -m elf_i386 -Ttext 0x10000000 -e _entry -o $@ $<
+
+$(HELLO_BIN): $(HELLO_ELF)
+	$(OBJCOPY) -O binary $< $@
+
 # ---------- 磁盘镜像 ----------
 # Linux：create_disk.sh（bash 移植版，仅 coreutils）
 # Windows：create_disk.ps1（PowerShell 原版）
@@ -134,7 +154,7 @@ else
 DISK_CMD = bash create_disk.sh
 endif
 
-$(DISK_IMG): $(SHELL_BIN) create_disk.sh
+$(DISK_IMG): $(USER_BINS) create_disk.sh
 	$(DISK_CMD)
 
 # ---------- 运行 ----------
@@ -161,4 +181,4 @@ clean-all: clean
 .PHONY: all run run-atthisconsole clean clean-all
 
 # 头文件依赖（-MMD 生成，改 include 头文件自动重编对应 .c）
--include $(OBJS:.o=.d) $(SHELL_OBJ:.o=.d)
+-include $(OBJS:.o=.d) $(SHELL_OBJ:.o=.d) $(HELLO_OBJ:.o=.d)

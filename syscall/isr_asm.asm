@@ -198,15 +198,21 @@ EXCEPTION 19, 0
 %macro IRQ 2
 global irq%1_handler
 irq%1_handler:
-    ; ⚠️ 同 isr80_handler：先 pusha 再存 task->esp（指向 pusha 帧，
-    ; iret 帧在正下方）。恢复时 switch_to_user 手动 pop + iret，
-    ; 通用寄存器不再丢失。
+    ; ⚠️ 只在「从用户态打断」时才保存 task->esp。
+    ; [esp+36] = 中断时的 CS（pusha 前由 CPU 压入）：0x08 = 内核态。
+    ; 内核态打断（如用户任务正在执 syscall）保存的是同特权级 3 字帧
+    ; （仅 EIP/CS/EFLAGS，无 SS/ESP）；若覆盖 task->esp，之后
+    ; switch_to_user 按跨特权级 5 字帧 iret 会弹出垃圾 ESP/SS → #GP
+    ; （实测：spawn 子进程后 shell 在 SYS_IDLE 里被 IRQ0 打断即中招）。
+    ; 用户态打断才是 5 字帧，正是 switch_to_user 恢复所需的。
     pusha
+    cmp dword [esp+36], 0x08
+    je %%donotsave
     mov eax, [current_task]
     test eax, eax
-    jz %%nosave
+    jz %%donotsave
     mov [eax], esp
-    %%nosave:
+%%donotsave:
     %if %1 == 0
         ; pusha 后 [esp+36]：内核态 = CS(0x08)，用户态 = 用户 ESP
         ; （栈地址，不会是 0x08）。EOI 由 pit_tick_handler 内部发

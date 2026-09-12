@@ -269,6 +269,26 @@ task_t* task_create(const char* name, void (*entry)(void)) {
 task_t* task_create_user(const char* name, void* entry, void* stack) {
     if (!entry || !stack) return NULL;
 
+    /* ⚠️ 架构升级（地址空间隔离）：每个用户任务创建独立页目录。
+     * 目录复制内核全部页表（共享，无 USER 位），用户代码/栈
+     * 由加载器映射到该目录的私有区域。 */
+    uint32_t* dir = vmm_create_directory();
+    if (!dir) return NULL;
+
+    task_t* task = task_create_user_dir(name, dir, entry, stack);
+    if (!task) {
+        vmm_destroy_directory(dir);   /* 页由调用方负责，此时尚未映射 */
+        return NULL;
+    }
+    return task;
+}
+
+/* 用调用方提供的页目录创建用户任务。页目录归任务所有（退出时销毁），
+ * 但目录内的用户页由调用方映射并登记到 task->user_virt_pages。
+ * 拆出这层是为了让 spawn 加载器能「先建目录→映射→成功后才挂任务」 */
+task_t* task_create_user_dir(const char* name, uint32_t* dir, void* entry, void* stack) {
+    if (!entry || !stack || !dir) return NULL;
+
     /* 分配 PCB */
     task_t* task = (task_t*)pmm_alloc_page();
     if (!task) return NULL;
@@ -284,15 +304,7 @@ task_t* task_create_user(const char* name, void* entry, void* stack) {
         return NULL;
     }
 
-    /* ⚠️ 架构升级（地址空间隔离）：每个用户任务创建独立页目录。
-     * 目录复制内核全部页表（共享，无 USER 位），用户代码/栈
-     * 由 load_and_run_shell 映射到该目录的私有区域。 */
-    task->page_directory = vmm_create_directory();
-    if (!task->page_directory) {
-        pmm_free_page((void*)kstack);
-        pmm_free_page(task);
-        return NULL;
-    }
+    task->page_directory = dir;
 
     /* 在内核栈顶布置上下文帧 */
     uint32_t* frame = (uint32_t*)((uint32_t)kstack + PAGE_SIZE);
@@ -322,7 +334,8 @@ task_t* task_create_user(const char* name, void* entry, void* stack) {
     task->eip = (uint32_t)entry;
     task->kernel_esp0 = (uint32_t)kstack + PAGE_SIZE;  /* 内核栈顶（用户态中断用） */
     task->is_user = true;  /* 用户态任务 */
-    /* page_directory 已在上面创建（独立目录） */
+    task->user_entry = (uint32_t)entry;       /* iret 入参（kmain 自举用户态用） */
+    task->user_stack_top = (uint32_t)stack + PAGE_SIZE;
 
     int i;
     for (i = 0; i < 31 && name && name[i]; i++)
@@ -400,6 +413,14 @@ void schedule(void) {
         current_task = next_task;
         current_task->state = TASK_RUNNING;
 
+        /* ⚠️ 补 TSS.esp0：正常分支有这步，终止分支之前漏了。
+         * 不补的话切到用户态后继任者下一次 int 0x80 仍用「刚退出任务」
+         * 的内核栈（已回收/将回收）——实测退出的子进程内核栈被父进程
+         * syscall 帧写入，父任务 esp 指向已释放内存，切回时靠侥幸不崩。 */
+        if (current_task->kernel_esp0) {
+            tss.esp0 = current_task->kernel_esp0;
+        }
+
         /* 同正常分支：切换 CR3 到目标任务页目录 */
         if (current_task->page_directory &&
             current_task->page_directory != vmm_get_current_directory()) {
@@ -437,6 +458,7 @@ void schedule(void) {
     task_t* prev = current_task;
     prev->state = TASK_READY;
     next->state = TASK_RUNNING;
+
 
     if (next->kernel_esp0) {
         tss.esp0 = next->kernel_esp0;   /* 用户态中断切回的内核栈 */

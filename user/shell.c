@@ -48,6 +48,8 @@
 #define SYS_POWEROFF   47  /* 关机（不返回） */
 #define SYS_REBOOT     48  /* 重启（不返回） */
 #define SYS_IDLE       49  /* 空闲休眠：hlt 到下次中断，避免事件循环忙转 */
+#define SYS_SPAWN      50  /* 运行新用户程序（ebx=路径），返回子进程 PID */
+#define SYS_GETPID     51  /* 读当前进程 PID */
 
 /* stat 结果（与内核 stat_info_t 一致，16 字节） */
 struct stat_info {
@@ -144,6 +146,13 @@ static void yield(void) {
 /* idle - 空闲休眠：无输入可处理时让 CPU hlt 到下次中断（省电/降占用） */
 static void idle(void) {
     __asm__ volatile ("int $0x80" : : "a"(SYS_IDLE) : "memory");
+}
+
+/* spawn_sys - 加载并运行新用户程序，返回子进程 PID 或负 errno */
+static int spawn_sys(const char* path) {
+    int r;
+    __asm__ volatile ("int $0x80" : "=a"(r) : "a"(SYS_SPAWN), "b"((unsigned int)path) : "memory");
+    return r;
 }
 
 /* getmouse - 通过系统调用获取鼠标状态 */
@@ -649,12 +658,13 @@ static void cmd_help(const char* args) { (void)args;
         { "umount",   "unmount" },
         { "devices",  "devices & mounts" },
         { "time",     "date & time" },
+        { "run",      "run program" },
         { "uptime",   "uptime" },
         { "settings", "settings TUI" },
         { "shutdown", "power off" },
         { "reboot",   "restart" },
     };
-    enum { N = 25, ROWS = (N + 1) / 2 };
+    enum { N = 26, ROWS = (N + 1) / 2 };
     clear_screen();
     write("HaoOS Shell v0.1 - commands:\n");
     for (int i = 0; i < ROWS; i++) {
@@ -768,6 +778,23 @@ static void cmd_busy(const char* args) { (void)args;
     for (unsigned int i = 0; i < 30000000; i++) x += i;  /* ~1-2 秒 */
     (void)x;
     write("busy done.\n");
+}
+
+/* cmd_run - 运行另一个用户程序（SYS_SPAWN）。
+ * 内核把目标程序加载进独立地址空间，返回子进程 PID；
+ * 子进程就绪后由调度器并发执行（shell 在 idle 里让出 CPU）。 */
+static void cmd_run(const char* args) {
+    if (*args == '\0') { write("usage: run <path>\n"); return; }
+    int pid = spawn_sys(args);
+    if (pid < 0) {
+        write("run: cannot load '");
+        write(args);
+        write("'\n");
+        return;
+    }
+    write("run: spawned pid ");
+    print_num(pid);
+    write("\n");
 }
 
 /* cmd_uptime - 显示开机时长（秒 → 天/时/分/秒） */
@@ -1470,6 +1497,7 @@ static command_t commands[] = {
     { "devices", cmd_devices },
     { "time",  cmd_time },
     { "busy",  cmd_busy },
+    { "run",   cmd_run },
     { "uptime", cmd_uptime },
     { "usb",   cmd_usb },
     { "settings", cmd_settings },

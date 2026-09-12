@@ -58,8 +58,42 @@ int sys_idle(void) {
         int x = 0, y = 0, b = 0;
         mouse_get_packet(&x, &y, &b);
         if (x != lx || y != ly || b != lb) break;   /* 鼠标动了/点了 */
+
+        /* 没有输入：让出 CPU，让其他就绪任务（SYS_SPAWN 起的子进程）跑。
+         * 调度器没有其他就绪任务时直接返回，随即再次 hlt，仍 ≈0% 占用 */
+        yield();
     }
     return 0;
+}
+
+/* 运行新用户程序：从 FAT 路径加载到独立地址空间并执行。
+ * ebx = 用户态路径字符串指针。返回子进程 PID（>0）或负 errno。
+ * 子进程为 READY，下一次调度（shell 在 SYS_IDLE 里 yield）就轮到它。 */
+static int sys_spawn(uint32_t path) {
+    if (!path) return -EINVAL;
+    if (!vmm_is_user_accessible(path)) return -EFAULT;
+
+    /* 逐页校验并把路径拷进内核缓冲（最多 63 字节 + NUL） */
+    char kpath[64];
+    const char* p = (const char*)path;
+    bool terminated = false;
+    for (uint32_t i = 0; i < 63; i++) {
+        if (i > 0 && (i & 0xFFF) == 0 && !vmm_is_user_accessible(path + i))
+            return -EFAULT;
+        kpath[i] = p[i];
+        if (p[i] == '\0') { terminated = true; break; }
+    }
+    if (!terminated) return -EINVAL;   /* 路径过长/未终止 */
+    kpath[63] = '\0';
+
+    task_t* child = task_spawn_program(kpath);
+    if (!child) return -ENOENT;        /* 文件不存在/加载失败 */
+    return (int)child->pid;
+}
+
+/* 当前进程 PID */
+static int sys_getpid(void) {
+    return current_task ? (int)current_task->pid : -1;
 }
 
 /* 用户指针必须先验 PAGE_USER，否则恶意程序能骗内核读任意内存。
@@ -812,6 +846,15 @@ void syscall_dispatcher(regs_t *regs) {
 
         case SYS_IDLE:
             ret = sys_idle();
+            break;
+
+        case SYS_SPAWN:
+            /* ebx = 用户态路径字符串指针 */
+            ret = sys_spawn(regs->ebx);
+            break;
+
+        case SYS_GETPID:
+            ret = sys_getpid();
             break;
 
         default:

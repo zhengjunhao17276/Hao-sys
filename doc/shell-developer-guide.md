@@ -52,7 +52,7 @@ static int getmouse(int *x, int *y, int *buttons) {
 
 > 指针参数会被内核逐页校验（`vmm_is_user_accessible`），必须指向用户可访问内存，不能传内核地址或野指针。
 
-## 3. 系统调用完整列表（44 个）
+## 3. 系统调用完整列表（47 个）
 
 完整档案见 [syscalls.md](syscalls.md)——每个调用的参数、返回值、错误语义、示例都有。这里只列分类速查表：
 
@@ -64,6 +64,7 @@ static int getmouse(int *x, int *y, int *buttons) {
 | 凭据/权限 | GETUID(38) GETGID(39) GETEUID(40) GETEGID(41) SETUID(42) SETGID(43) STAT(44) CHMOD(45) CHOWN(46) |
 | 电源 | POWEROFF(47) REBOOT(48) |
 | 系统信息 | EXIT(4) READ_SECT(5) TASKS(19) GET_TIME(20) GET_DATE(21) UPTIME(23) YIELD(26) USB_INFO(27) DEVICES(30) |
+| 进程/执行 | SPAWN(50) GETPID(51) IDLE(49) |
 
 调用约定：`eax=调用号, ebx/ecx/edx=参数, int $0x80, 返回值在 eax`。内联汇编封装示例：
 
@@ -154,6 +155,6 @@ gcc -m32 -ffreestanding -fno-pic -fno-stack-protector -c shell.c -o shell.o
 ld -m elf_i386 -Ttext 0 -e _entry --oformat binary shell.o -o shell.bin
 ```
 
-`create_disk.sh` 会把 `user/shell.bin` 写进 `disk.img` 的 FAT 根目录。换 Shell 后重新生成磁盘镜像再启动 QEMU。
+`create_disk.sh` / `make_image.sh` 会把 `user/shell.bin`、`user/hello.bin` 写进 FAT 的 `/BIN/`。换程序后重新生成镜像再启动 QEMU。
 
-> 注意：内核当前只自动加载 `SHELL.BIN` 这一个用户程序；想跑多个程序需扩展 `kmain.c` 的加载逻辑（加载地址、页表映射、任务创建）。
+> 多程序：内核现在支持**运行多个用户程序**（每个独立地址空间）。`hello.c` 就是第二个程序的模板（结构、`_entry` 写法、syscall 封装可直接照抄）；在 shell 里用 `run /bin/yourprog.bin`（走 `SYS_SPAWN(50)`）加载并**并发**执行，程序自己用 `SYS_EXIT(4)` 退出。新增程序只需：① 仿 `hello.c` 写源码；② 在 `makefile` 加编译规则并加入、`create_disk.sh` / `make_image.sh` 把 `.bin` 放入 `/BIN/`。

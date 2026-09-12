@@ -16,11 +16,12 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KERNEL="$DIR/kernel.elf"
 SHELL_BIN="$DIR/user/shell.bin"
+HELLO_BIN="$DIR/user/hello.bin"
 STAGE1="$DIR/boot/stage1.bin"
 STAGE2="$DIR/boot/stage2.bin"
 OUT="$DIR/HaoOS.img"
 
-for f in "$KERNEL" "$SHELL_BIN" "$STAGE1" "$STAGE2"; do
+for f in "$KERNEL" "$SHELL_BIN" "$HELLO_BIN" "$STAGE1" "$STAGE2"; do
     [ -f "$f" ] || { echo "错误: 缺少 $f（先 make，再 make_boot.sh 生成 stage）" >&2; exit 1; }
 done
 
@@ -143,15 +144,19 @@ write_byte $((OFF + 1*BPS + 3))   0xFF
 DIR_BIN=2; DIR_ETC=3; DIR_HOME=4; DIR_USR=5; DIR_TMP=6
 
 SHELL_LEN=$(stat -c %s "$SHELL_BIN")
+HELLO_LEN=$(stat -c %s "$HELLO_BIN")
 cluster_count() { echo $(( (($1) + SPC*BPS - 1) / (SPC*BPS) )); }
 NC_SHELL=$(cluster_count "$SHELL_LEN")
+NC_HELLO=$(cluster_count "$HELLO_LEN")
 NC_KERNEL=$(cluster_count "$KERNEL_LEN")
 
 SHELL_START=9
-KERNEL_START=$((SHELL_START + NC_SHELL))
+HELLO_START=$((SHELL_START + NC_SHELL))
+KERNEL_START=$((HELLO_START + NC_HELLO))
 
 for CL in 2 3 4 5 6; do write_fat16 "$CL" 0xFFF8; done
 alloc_chain "$SHELL_START"   "$NC_SHELL"
+alloc_chain "$HELLO_START"   "$NC_HELLO"
 alloc_chain "$KERNEL_START"  "$NC_KERNEL"
 
 # ---------- 6. 根目录 ----------
@@ -169,12 +174,14 @@ for CL in $DIR_ETC $DIR_HOME $DIR_USR $DIR_TMP $DIR_BIN; do
 done
 BIN_SEC=$(sec_of_cluster "$DIR_BIN")
 write_dir_entry "$((OFF + BIN_SEC * BPS + 64))" "SHELL   BIN" 0x20 "$SHELL_START" "$SHELL_LEN"
+write_dir_entry "$((OFF + BIN_SEC * BPS + 96))" "HELLO   BIN" 0x20 "$HELLO_START" "$HELLO_LEN"
 
 # ---------- 8. 数据 ----------
 dd if="$SHELL_BIN" of="$OUT" bs="$BPS" seek=$((PART_LBA + $(sec_of_cluster "$SHELL_START"))) conv=notrunc status=none
+dd if="$HELLO_BIN" of="$OUT" bs="$BPS" seek=$((PART_LBA + $(sec_of_cluster "$HELLO_START"))) conv=notrunc status=none
 dd if="$KERNEL"    of="$OUT" bs="$BPS" seek=$((PART_LBA + $(sec_of_cluster "$KERNEL_START"))) conv=notrunc status=none
 
 echo "HaoOS.img created: $((SIZE / 1024 / 1024)) MB"
 echo "  boot: stage1(MBR)+stage2+kernel.elf blob ($KERNEL_SECTORS sectors @ LBA $KERNEL_BLOB_LBA)"
-echo "  fs:   FAT16 @ LBA $PART_LBA (/BIN/SHELL.BIN + /KERNEL.ELF)"
+echo "  fs:   FAT16 @ LBA $PART_LBA (/BIN/SHELL.BIN + /BIN/HELLO.BIN + /KERNEL.ELF)"
 echo "  启动: qemu-system-i386 -hda HaoOS.img"

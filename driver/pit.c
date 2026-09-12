@@ -48,13 +48,13 @@ void pit_tick_handler(int from_user) {
      * 宏尾部（call 之后）的 EOI 永远不会执行 → PIC 卡死。 */
     pic_send_eoi(0);
 
-    /* ⚠️ 架构升级（#4 内核态抢占）：不再限制用户态。
-     * 安全性由 irqlock（VGA/FAT 等共享状态持锁期间 IF=0，IRQ0 被屏蔽，
-     * 持锁者不会被抢占）保证——不持锁的内核代码可被抢占，恢复靠
-     * 中断帧 iret（CS 保持 0x08 回内核态），与用户态抢占同一机制。
-     * from_user 参数保留（调试用），不再作为调度条件。 */
-    (void)from_user;
-    if (current_task && current_task->is_user) {
+    /* ⚠️ 只在「用户态被打断」时抢占。若从内核态打断用户任务（syscall 中途），
+     * 保存下来的是同特权级的 3 字 iret 帧（无 SS/ESP）；而 switch_to_user
+     * 恢复时按跨特权级的 5 字帧 iret → 弹出垃圾 ESP/SS → #GP。
+     * 实测：spawn 子进程后 shell 在 SYS_IDLE 内核循环里被 PIT 打断、切走再
+     * 切回就崩（以前没别的就绪任务，schedule 直接返回，问题被掩盖）。
+     * 内核态代码靠 irqlock（IF=0）自我保护，不在这里抢。 */
+    if (from_user && current_task && current_task->is_user) {
         current_task->ticks_used++;
         if (current_task->ticks_used >= TIME_SLICE_TICKS) {
             current_task->ticks_used = 0;

@@ -46,6 +46,9 @@ typedef struct task_struct {
 
     uint32_t* page_directory;  /* 页目录：用户任务各自独立，内核任务为内核目录 */
 
+    uint32_t user_entry;       /* 用户程序入口（iret EIP） */
+    uint32_t user_stack_top;   /* 用户栈顶（iret ESP） */
+
     /* 用户态映射页登记：任务退出时逐一 unmap + 释放物理页防泄漏。
      * 上限 = load_and_run_shell 的 64 页保险丝 + 1 页用户栈 */
     uint32_t user_virt_pages[96];
@@ -69,6 +72,15 @@ task_t* task_create(const char* name, void (*entry)(void));
 
 /* 创建用户任务，失败返回 NULL。首次切换经 iret 进 ring3 */
 task_t* task_create_user(const char* name, void* entry, void* stack);
+
+/* 用调用方提供的页目录创建用户任务（页由调用方映射到该目录）。
+ * 与 task_create_user 的区别：不自己 vmm_create_directory，
+ * 便于加载器「先建目录→映射→成功后才挂任务」，失败清理更简单 */
+task_t* task_create_user_dir(const char* name, uint32_t* dir, void* entry, void* stack);
+
+/* 从 FAT 路径（如 "/BIN/HELLO.BIN"）加载用户程序到独立地址空间，
+ * 创建 READY 用户任务。成功返回任务指针，失败返回 NULL（已清理干净） */
+task_t* task_spawn_program(const char* vfs_path);
 
 /* 设置 TSS.esp0。不经调度器直接 iret 进用户态前必须调，
  * 否则中断时 CPU 用 esp0=0 压栈直接崩 */
