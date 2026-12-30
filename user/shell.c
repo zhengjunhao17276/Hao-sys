@@ -604,13 +604,19 @@ static const char* resolve_path(const char* in, char* out, unsigned int out_size
         raw[r] = '\0';
     }
 
-    /* 逐段解析：. 丢弃，.. 弹栈，其余入栈 */
-    char segs[16][16];
+    /* 逐段解析：. 丢弃，.. 弹栈，其余入栈。
+     * raw 最长 127 字节，全为单字符段时最多约 64 段；旧实现 segs[16]
+     * 且 n 无上限，>16 段的路径会写越界（栈溢出）。这里给足 64 段并
+     * 用 overflow 兜底，保证任何输入都不会越界。 */
+    #define PATH_SEG_MAX 64
+    char segs[PATH_SEG_MAX][16];
     int n = 0;
+    int overflow = 0;
     unsigned int i = 0;
     while (raw[i]) {
         while (raw[i] == '/') i++;
         if (!raw[i]) break;
+        if (n >= PATH_SEG_MAX) { overflow = 1; break; }
         unsigned int s = 0;
         while (raw[i] && raw[i] != '/' && s < 15) { segs[n][s++] = raw[i++]; }
         segs[n][s] = '\0';
@@ -623,7 +629,8 @@ static const char* resolve_path(const char* in, char* out, unsigned int out_size
         }
     }
 
-    /* 拼回绝对路径 */
+    /* 拼回绝对路径；段数超限时返回空串让系统调用自行报错 */
+    if (overflow) { out[0] = '\0'; return out; }
     unsigned int o = 0;
     out[o++] = '/';
     for (int k = 0; k < n && o < out_size - 2; k++) {
@@ -1317,13 +1324,21 @@ static const char* glyph_names[] = { "Block", "Dark", "Mid", "Light", "Right", "
 static const int   glyph_values[] = { 0xDB, 0xB2, 0xB1, 0xB0, 0x10, 0x11, 0x1E, 0x1F };
 #define GLYPH_COUNT 8
 
-/* print_num - 十进制整数输出 */
+/* print_num - 十进制整数输出。
+ * ⚠️ int 最大 10 位（-2147483648），旧 buf[8] 会写越界；
+ * 且 -v 对 INT_MIN 是未定义行为，这里改用无符号数处理。 */
 static void print_num(int v) {
-    char buf[8];
+    char buf[12];
     int idx = 0;
+    unsigned int u;
     if (v == 0) { putchar('0'); return; }
-    if (v < 0) { putchar('-'); v = -v; }
-    while (v > 0) { buf[idx++] = '0' + (v % 10); v /= 10; }
+    if (v < 0) {
+        putchar('-');
+        u = (unsigned int)(-(v + 1)) + 1u;   /* INT_MIN 也安全 */
+    } else {
+        u = (unsigned int)v;
+    }
+    while (u > 0 && idx < (int)sizeof(buf)) { buf[idx++] = '0' + (u % 10); u /= 10; }
     while (idx > 0) putchar(buf[--idx]);
 }
 

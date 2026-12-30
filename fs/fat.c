@@ -22,6 +22,13 @@ static bool fat_dev_write(fat_fs_t* fs, uint32_t lba, const void* buf) {
     return fs->dev->write_sector(fs->base_lba + lba, buf);
 }
 
+/* 同步写第二份 FAT（仅当卷确实有多份 FAT 时）。
+ * num_fats==1 的卷若无条件写 fat_sector+fat_size，会写进数据区破坏文件。 */
+static void fat_write_mirror(fat_fs_t* fs, uint32_t fat_sector, const void* buf) {
+    if (fs->bpb.num_fats > 1)
+        fat_dev_write(fs, fat_sector + fs->fat_size, buf);
+}
+
 /* FAT12 项 1.5 字节（奇偶簇取高/低 12 位）；FAT16 直接偏移；
  * FAT32 4 字节仅低 28 位有效 */
 static uint32_t read_fat_entry(fat_fs_t* fs, uint32_t cluster) {
@@ -59,6 +66,25 @@ static uint32_t read_fat_entry(fat_fs_t* fs, uint32_t cluster) {
         if (!fat_dev_read(fs, fat_sector, fs->sector_buffer)) return 0x0FFFFFFF;
         return *(uint32_t*)(fs->sector_buffer + offset) & 0x0FFFFFFF;
     }
+    return 0x0FFFFFFF;
+}
+
+/* 链尾（EOC）判定：阈值必须按 FAT 类型区分。
+ * FAT12 有效簇号最大 0xFF6，EOC = 0xFF8..0xFFF；
+ * FAT16 最大 0xFFF6，EOC = 0xFFF8..0xFFFF；
+ * FAT32 最大 0x0FFFFFF6，EOC = 0x0FFFFFF8..0x0FFFFFFF。
+ * ⚠️ 统一用 FAT32 阈值判断 FAT12/16 是错的：驱动给 FAT16 写 0xFFF8
+ * 当链尾，0xFFF8 < 0x0FFFFFF8，会一直找不到链尾、越界读簇。 */
+static bool fat_is_eoc(fat_fs_t* fs, uint32_t cluster) {
+    if (fs->fs_type == FAT12) return cluster >= 0x0FF8;
+    if (fs->fs_type == FAT16) return cluster >= 0xFFF8;
+    return cluster >= 0x0FFFFFF8;   /* FAT32 / 未知 */
+}
+
+/* 写链尾时用的值（write_fat_entry 会按类型掩码，这里给各类型最大值即可） */
+static uint32_t fat_eoc_value(fat_fs_t* fs) {
+    if (fs->fs_type == FAT12) return 0x0FFF;
+    if (fs->fs_type == FAT16) return 0xFFFF;
     return 0x0FFFFFFF;
 }
 
@@ -116,6 +142,11 @@ static bool fat_bpb_load(fat_fs_t* fs) {
 
     if (fs->sector_buffer[510] != 0x55 || fs->sector_buffer[511] != 0xAA) {
         vga_write("[FAT] Invalid boot sector signature (0x55AA missing).\n");
+        return false;
+    }
+
+    if (fs->bpb.num_fats == 0 || fs->bpb.num_fats > 4) {
+        vga_write("[FAT] Invalid number of FATs.\n");
         return false;
     }
 
@@ -240,7 +271,7 @@ uint32_t fat_read_dir(fat_fs_t* fs, uint32_t dir_cluster, fat_dirent_t* entries,
 
         if (cluster == 0) break;   /* 根目录固定区读完 */
         uint32_t next = read_fat_entry(fs, cluster);
-        if (next >= 0x0FFFFFF8) break;
+        if (fat_is_eoc(fs, next)) break;
         cluster = next;
     }
     irq_unlock(fl);
@@ -304,7 +335,7 @@ static int dir_find_slot(fat_fs_t* fs, uint32_t dir_cluster, const char* name_83
         }
         if (cluster == 0) break;
         uint32_t next = read_fat_entry(fs, cluster);
-        if (next >= 0x0FFFFFF8) break;
+        if (fat_is_eoc(fs, next)) break;
         cluster = next;
     }
     return 0;   /* 目录满 */
@@ -321,7 +352,7 @@ static void write_fat_entry(fat_fs_t* fs, uint32_t cluster, uint32_t value) {
         if (!fat_dev_read(fs, fat_sector, fs->sector_buffer)) return;
         *(uint16_t*)(fs->sector_buffer + offset) = (uint16_t)(value & 0xFFFF);
         fat_dev_write(fs, fat_sector, fs->sector_buffer);
-        fat_dev_write(fs, fat_sector + fs->fat_size, fs->sector_buffer);   /* 镜像 FAT2 */
+        fat_write_mirror(fs, fat_sector, fs->sector_buffer);   /* 镜像 FAT2 */
 
     } else if (fs->fs_type == FAT32) {
         fat_offset = cluster * 4;
@@ -331,7 +362,7 @@ static void write_fat_entry(fat_fs_t* fs, uint32_t cluster, uint32_t value) {
         *(uint32_t*)(fs->sector_buffer + offset) =
             (*(uint32_t*)(fs->sector_buffer + offset) & 0xF0000000) | (value & 0x0FFFFFFF);
         fat_dev_write(fs, fat_sector, fs->sector_buffer);
-        fat_dev_write(fs, fat_sector + fs->fat_size, fs->sector_buffer);
+        fat_write_mirror(fs, fat_sector, fs->sector_buffer);
 
     } else if (fs->fs_type == FAT12) {
         fat_offset = cluster * 3 / 2;
@@ -361,17 +392,17 @@ static void write_fat_entry(fat_fs_t* fs, uint32_t cluster, uint32_t value) {
             fs->sector_buffer[offset]     = (uint8_t)(v & 0xFF);
             fs->sector_buffer[offset + 1] = (uint8_t)((v >> 8) & 0xFF);
             fat_dev_write(fs, fat_sector, fs->sector_buffer);
-            fat_dev_write(fs, fat_sector + fs->fat_size, fs->sector_buffer);
+            fat_write_mirror(fs, fat_sector, fs->sector_buffer);
         } else {
             /* 跨扇区：低字节写本扇区尾，高字节写下一扇区头 */
             fs->sector_buffer[offset] = (uint8_t)(v & 0xFF);
             fat_dev_write(fs, fat_sector, fs->sector_buffer);
-            fat_dev_write(fs, fat_sector + fs->fat_size, fs->sector_buffer);
+            fat_write_mirror(fs, fat_sector, fs->sector_buffer);
             if (!fat_dev_read(fs, fat_sector + 1, fs->sector_buffer)) return;
             fs->sector_buffer[0] = (uint8_t)((v >> 8) & 0xFF);
             (void)old_lo; (void)old_hi;
             fat_dev_write(fs, fat_sector + 1, fs->sector_buffer);
-            fat_dev_write(fs, fat_sector + 1 + fs->fat_size, fs->sector_buffer);
+            fat_write_mirror(fs, fat_sector + 1, fs->sector_buffer);
         }
     }
 }
@@ -383,7 +414,7 @@ static bool dir_extend(fat_fs_t* fs, uint32_t dir_cluster, uint32_t* new_lba) {
     uint32_t guard = 0;
     while (cluster >= 2 && guard++ < 65536) {
         uint32_t next = read_fat_entry(fs, cluster);
-        if (next >= 0x0FFFFFF8) break;
+        if (fat_is_eoc(fs, next)) break;
         cluster = next;
     }
     if (cluster < 2) return false;
@@ -394,7 +425,7 @@ static bool dir_extend(fat_fs_t* fs, uint32_t dir_cluster, uint32_t* new_lba) {
     for (uint32_t c = 2; c < max_cluster; c++) {
         if (read_fat_entry(fs, c) == 0x0000) {
             write_fat_entry(fs, cluster, c);       /* 链尾 → 新簇 */
-            write_fat_entry(fs, c, 0xFFF8);        /* 新簇成为新链尾 */
+            write_fat_entry(fs, c, fat_eoc_value(fs));        /* 新簇成为新链尾 */
             uint32_t lba = fs->first_data_sector + (c - 2) * fs->sectors_per_cluster;
             for (uint32_t s = 0; s < fs->sectors_per_cluster; s++) {
                 memset(fs->sector_buffer, 0, fs->bytes_per_sector);
@@ -627,7 +658,7 @@ uint32_t fat_load_file(fat_fs_t* fs, const fat_dirent_t* entry, void* buffer, ui
     uint32_t cluster = first_cluster;
     if (cluster < 2) { irq_unlock(fl); return 0; }
 
-    while (remaining > 0 && cluster < 0x0FFFFFF8) {
+    while (remaining > 0 && cluster >= 2 && !fat_is_eoc(fs, cluster)) {
         uint32_t lba = fs->first_data_sector + (cluster - 2) * fs->sectors_per_cluster;
         for (uint32_t s = 0; s < fs->sectors_per_cluster && remaining > 0; s++) {
             if (!fat_dev_read(fs, lba + s, fs->sector_buffer)) {
@@ -640,7 +671,7 @@ uint32_t fat_load_file(fat_fs_t* fs, const fat_dirent_t* entry, void* buffer, ui
             remaining -= copy;
         }
         uint32_t next = read_fat_entry(fs, cluster);
-        if (next >= 0x0FFFFFF8) break;
+        if (fat_is_eoc(fs, next)) break;
         cluster = next;
     }
     irq_unlock(fl);
@@ -666,7 +697,7 @@ uint32_t fat_load_file_off(fat_fs_t* fs, const fat_dirent_t* entry,
     uint32_t skip = offset;
     if (cluster < 2) { irq_unlock(fl); return 0; }
 
-    while (remaining > 0 && cluster < 0x0FFFFFF8) {
+    while (remaining > 0 && cluster >= 2 && !fat_is_eoc(fs, cluster)) {
         uint32_t lba = fs->first_data_sector + (cluster - 2) * fs->sectors_per_cluster;
         for (uint32_t s = 0; s < fs->sectors_per_cluster && remaining > 0; s++) {
             if (!fat_dev_read(fs, lba + s, fs->sector_buffer)) {
@@ -690,7 +721,7 @@ uint32_t fat_load_file_off(fat_fs_t* fs, const fat_dirent_t* entry,
             remaining -= copy;
         }
         uint32_t next = read_fat_entry(fs, cluster);
-        if (next >= 0x0FFFFFF8) break;
+        if (fat_is_eoc(fs, next)) break;
         cluster = next;
     }
     irq_unlock(fl);
@@ -701,10 +732,10 @@ uint32_t fat_load_file_off(fat_fs_t* fs, const fat_dirent_t* entry,
 static void fat_free_chain(fat_fs_t* fs, uint32_t first_cluster) {
     uint32_t c = first_cluster;
     uint32_t guard = 0;
-    while (c >= 2 && c < 0x0FFFFFF8 && guard++ < 65536) {
+    while (c >= 2 && !fat_is_eoc(fs, c) && guard++ < 65536) {
         uint32_t next = read_fat_entry(fs, c);
         write_fat_entry(fs, c, 0x0000);
-        if (next >= 0x0FFFFFF8) break;
+        if (fat_is_eoc(fs, next)) break;
         c = next;
     }
 }
@@ -801,10 +832,10 @@ static bool fat_write_file_impl(fat_fs_t* fs, const char* filename, const void* 
         fat_free_chain(fs, first_cluster);
         return false;
     }
-    if (prev_cluster) write_fat_entry(fs, prev_cluster, 0xFFF8);   /* 链尾标记 */
+    if (prev_cluster) write_fat_entry(fs, prev_cluster, fat_eoc_value(fs));   /* 链尾标记 */
 
-    /* 覆盖时释放旧链（在新链分配成功之后，避免中途失败丢数据） */
-    if (overwriting && old_first_cluster >= 2) fat_free_chain(fs, old_first_cluster);
+    /* ⚠️ 旧链先不释放：必须等新目录项真正落盘、文件已指向新链之后再释放，
+     * 否则中途任何失败都会让文件挂在已释放的簇链上 → 数据丢失。 */
 
     /* 写数据扇区（最后一簇不足的部分补零） */
     const uint8_t* src = (const uint8_t*)data;
@@ -825,12 +856,15 @@ static bool fat_write_file_impl(fat_fs_t* fs, const char* filename, const void* 
             remaining -= copy;
         }
         uint32_t next = read_fat_entry(fs, c);
-        if (next >= 0x0FFFFFF8) break;
+        if (fat_is_eoc(fs, next)) break;
         c = next;
     }
 
     /* 填充目录项并写回 */
-    if (!fat_dev_read(fs, entry_sector, fs->sector_buffer)) return false;
+    if (!fat_dev_read(fs, entry_sector, fs->sector_buffer)) {
+        fat_free_chain(fs, first_cluster);   /* 旧链仍被目录项引用，保留 */
+        return false;
+    }
     fat_dirent_t* e = (fat_dirent_t*)(fs->sector_buffer + entry_offset);
     for (int i = 0; i < 11; i++) e->name[i] = (uint8_t)name_83[i];
     e->attributes = 0x20;                  /* 归档属性 */
@@ -843,8 +877,13 @@ static bool fat_write_file_impl(fat_fs_t* fs, const char* filename, const void* 
     { fat_dirent_time_t t = fat_now_dirent_time(); e->last_write_time = t.time; e->last_write_date = t.date; }  /* 修改时间戳 */
     e->cluster_low = (uint16_t)(first_cluster & 0xFFFF);
     e->file_size = size;
-    if (!fat_dev_write(fs, entry_sector, fs->sector_buffer)) return false;
+    if (!fat_dev_write(fs, entry_sector, fs->sector_buffer)) {
+        fat_free_chain(fs, first_cluster);   /* 目录项没更新，旧链仍是文件的链 */
+        return false;
+    }
 
+    /* 新目录项已落盘，文件现在指向新链，可以安全释放旧链了 */
+    if (overwriting && old_first_cluster >= 2) fat_free_chain(fs, old_first_cluster);
     return true;
 }
 
@@ -877,7 +916,7 @@ static bool fat_mkdir_impl(fat_fs_t* fs, const char* path) {
     }
     if (new_cluster == 0) return false;   /* 磁盘满 */
 
-    write_fat_entry(fs, new_cluster, 0xFFF8);   /* 单簇目录，链尾 */
+    write_fat_entry(fs, new_cluster, fat_eoc_value(fs));   /* 单簇目录，链尾 */
     uint32_t lba = fs->first_data_sector + (new_cluster - 2) * fs->sectors_per_cluster;
     for (uint32_t s = 0; s < fs->sectors_per_cluster; s++) {
         memset(fs->sector_buffer, 0, fs->bytes_per_sector);
@@ -896,7 +935,7 @@ static bool fat_mkdir_impl(fat_fs_t* fs, const char* path) {
     dotdot.name[0] = 0x2E;
     dotdot.name[1] = 0x2E;
     for (int i = 2; i < 11; i++) dotdot.name[i] = 0x20;                  /* "..         " */
-    uint32_t parent_cluster = (parent == 0 && fs->fs_type == FAT32) ? 0x0FFFFFF8 : parent;
+    uint32_t parent_cluster = parent;   /* FAT 根的父目录统一用 0（含 FAT32） */
     dotdot.cluster_low = (uint16_t)(parent_cluster & 0xFFFF);
     dotdot.cluster_high = (uint16_t)((parent_cluster >> 16) & 0xFFFF);
 

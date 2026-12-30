@@ -20,6 +20,40 @@
 #include "../include/lib/errno.h"
 #include <stdint.h>
 
+/* ---- 用户指针有界校验工具 ----
+ * 旧实现很多 syscall 只校验指针所在首页就把它当 C 字符串/缓冲使用：
+ *   - 用户传一个「所在页内没有 NUL」的字符串，内核会一路扫进未映射地址
+ *     → ring0 页错误（EX:0E）整机停机；
+ *   - 长度字段还会让 buf + len - 1 整数回绕，绕过首尾校验。
+ * user_str_ok 保证字符串在用户页内、且在 max 字节内终止；
+ * user_range_ok 保证 [ptr, ptr+len) 涉及到的每一页都可访问。
+ * 校验通过后内核即可安全地直接使用该用户指针。 */
+#define SYSCALL_STR_MAX 256u
+
+static bool user_str_ok(uint32_t uptr, uint32_t max) {
+    if (!uptr) return false;
+    if (!vmm_is_user_accessible(uptr)) return false;
+    const char* p = (const char*)uptr;
+    for (uint32_t i = 0; i < max; i++) {
+        if (i > 0 && (i & 0xFFFu) == 0 && !vmm_is_user_accessible(uptr + i))
+            return false;
+        if (p[i] == '\0') return true;
+    }
+    return false;
+}
+
+static bool user_range_ok(uint32_t uptr, uint32_t len) {
+    if (len == 0) return true;
+    if (!uptr) return false;
+    if (uptr + len < uptr) return false;          /* 32 位地址回绕 */
+    uint32_t end = uptr + len;
+    for (uint32_t a = uptr & 0xFFFFF000u; a < end; a += 0x1000u) {
+        if (!vmm_is_user_accessible(a)) return false;
+        if (a >= 0xFFFFF000u) break;              /* 防末页 +0x1000 回绕 */
+    }
+    return true;
+}
+
 int sys_putchar(char c) {
     vga_putchar(c);
     return 0;
@@ -134,17 +168,15 @@ void sys_exit(int status) {
 /* 读扇区（演示用）；缓冲须在用户页内，512B 可能跨页 */
 static int sys_read_sector(uint32_t lba, uint8_t *buffer) {
     if (!buffer) return 1;
-    if (!vmm_is_user_accessible((uint32_t)buffer)) return 1;
-    if (!vmm_is_user_accessible((uint32_t)buffer + 511)) return 1;
+    if (!user_range_ok((uint32_t)buffer, 512)) return 1;
     return ata_read_sector(lba, buffer) ? 0 : 1;
 }
 
 /* 读鼠标：3×int32（x, y, buttons）写入用户缓冲 */
 static int sys_getmouse(uint32_t buf) {
     if (!buf) return -1;
-    /* 校验 3 个 int32（12 字节）都在用户可访问的页内 */
-    if (!vmm_is_user_accessible(buf)) return -1;
-    if (!vmm_is_user_accessible(buf + 8)) return -1;
+    /* 校验 3 个 int32（12 字节）覆盖的每一页都在用户空间 */
+    if (!user_range_ok(buf, 12)) return -1;
     int x, y, buttons;
     mouse_get_packet(&x, &y, &buttons);
     volatile uint32_t *dest = (volatile uint32_t*)buf;
@@ -269,10 +301,9 @@ static int sys_check_parent_writable(fat_fs_t* fs, const char* sub) {
 
 static int sys_write_file(uint32_t filename, uint32_t data, uint32_t size) {
     if (!filename || !data) return -EINVAL;
-    if (!vmm_is_user_accessible(filename)) return -EFAULT;
+    if (!user_str_ok(filename, SYSCALL_STR_MAX)) return -EFAULT;
     if (size > 65536) return -EINVAL;
-    if (!vmm_is_user_accessible(data)) return -EFAULT;
-    if (size > 0 && !vmm_is_user_accessible(data + size - 1)) return -EFAULT;
+    if (!user_range_ok(data, size)) return -EFAULT;
 
     const char* sub;
     fat_fs_t* fs = vfs_resolve((const char*)filename, &sub);
@@ -304,10 +335,9 @@ static int sys_write_file(uint32_t filename, uint32_t data, uint32_t size) {
 /* 读文件：文件名/缓冲都在用户页内；返回实际字节数（≥0），失败返回负 errno */
 static int sys_read_file(uint32_t filename, uint32_t buf, uint32_t max_size) {
     if (!filename || !buf) return -EINVAL;
-    if (!vmm_is_user_accessible(filename)) return -EFAULT;
+    if (!user_str_ok(filename, SYSCALL_STR_MAX)) return -EFAULT;
     if (max_size == 0) return -EINVAL;
-    if (!vmm_is_user_accessible(buf)) return -EFAULT;
-    if (!vmm_is_user_accessible(buf + max_size - 1)) return -EFAULT;
+    if (!user_range_ok(buf, max_size)) return -EFAULT;
 
     const char* sub;
     fat_fs_t* fs = vfs_resolve((const char*)filename, &sub);
@@ -322,10 +352,9 @@ static int sys_read_file(uint32_t filename, uint32_t buf, uint32_t max_size) {
 /* 带偏移读文件（分块复制大文件用）：ebx=文件名, ecx=偏移, edx=缓冲, esi=最大长度 */
 static int sys_read_file_off(uint32_t filename, uint32_t offset, uint32_t buf, uint32_t max_size) {
     if (!filename || !buf) return -EINVAL;
-    if (!vmm_is_user_accessible(filename)) return -EFAULT;
+    if (!user_str_ok(filename, SYSCALL_STR_MAX)) return -EFAULT;
     if (max_size == 0) return -EINVAL;
-    if (!vmm_is_user_accessible(buf)) return -EFAULT;
-    if (!vmm_is_user_accessible(buf + max_size - 1)) return -EFAULT;
+    if (!user_range_ok(buf, max_size)) return -EFAULT;
 
     const char* sub;
     fat_fs_t* fs = vfs_resolve((const char*)filename, &sub);
@@ -340,7 +369,7 @@ static int sys_read_file_off(uint32_t filename, uint32_t offset, uint32_t buf, u
 /* 删除文件/空目录 */
 static int sys_delete_file(uint32_t filename) {
     if (!filename) return -EINVAL;
-    if (!vmm_is_user_accessible(filename)) return -EFAULT;
+    if (!user_str_ok(filename, SYSCALL_STR_MAX)) return -EFAULT;
     const char* sub;
     fat_fs_t* fs = vfs_resolve((const char*)filename, &sub);
     if (!fs) return -ENOENT;
@@ -369,7 +398,7 @@ static int sys_delete_file(uint32_t filename) {
 /* 创建子目录 */
 static int sys_mkdir(uint32_t path) {
     if (!path) return -EINVAL;
-    if (!vmm_is_user_accessible(path)) return -EFAULT;
+    if (!user_str_ok(path, SYSCALL_STR_MAX)) return -EFAULT;
     const char* sub;
     fat_fs_t* fs = vfs_resolve((const char*)path, &sub);
     if (!fs) return -ENOENT;
@@ -428,9 +457,8 @@ static int sys_setgid(uint32_t gid) {
 /* ---- stat / chmod / chown ---- */
 static int sys_stat(uint32_t path, uint32_t buf) {
     if (!path || !buf) return -EINVAL;
-    if (!vmm_is_user_accessible(path)) return -EFAULT;
-    /* stat_info_t 实际 16 字节（3×u16 + 对齐 2 + 2×u32）；buf+15 即末字节 */
-    if (!vmm_is_user_accessible(buf) || !vmm_is_user_accessible(buf + 15)) return -EFAULT;
+    if (!user_str_ok(path, SYSCALL_STR_MAX)) return -EFAULT;
+    if (!user_range_ok(buf, sizeof(stat_info_t))) return -EFAULT;
 
     const char* p = (const char*)path;
     stat_info_t st;
@@ -459,7 +487,7 @@ static int sys_stat(uint32_t path, uint32_t buf) {
 /* chmod：仅属主或 root；只改权限位（r/w/x + suid/sgid/sticky），类型位保持 */
 static int sys_chmod(uint32_t path, uint32_t mode) {
     if (!path) return -EINVAL;
-    if (!vmm_is_user_accessible(path)) return -EFAULT;
+    if (!user_str_ok(path, SYSCALL_STR_MAX)) return -EFAULT;
     const char* sub;
     fat_fs_t* fs = vfs_resolve((const char*)path, &sub);
     if (!fs) return -ENOENT;
@@ -478,7 +506,7 @@ static int sys_chmod(uint32_t path, uint32_t mode) {
 /* chown：仅 root；uid/gid=0xFFFF 表示保持原值 */
 static int sys_chown(uint32_t path, uint32_t uid, uint32_t gid) {
     if (!path) return -EINVAL;
-    if (!vmm_is_user_accessible(path)) return -EFAULT;
+    if (!user_str_ok(path, SYSCALL_STR_MAX)) return -EFAULT;
     if (!current_task || current_task->euid != 0) return -EPERM;
 
     const char* sub;
@@ -498,9 +526,9 @@ static int sys_chown(uint32_t path, uint32_t uid, uint32_t gid) {
  * ⚠️ /dev 是虚拟设备目录（devfs）：不落 FAT，直接枚举已注册设备 */
 static int sys_list(uint32_t path, uint32_t buf, uint32_t max) {
     if (!buf || max == 0) return -EINVAL;
-    if (path && !vmm_is_user_accessible(path)) return -EFAULT;
-    if (!vmm_is_user_accessible(buf)) return -EFAULT;
-    if (!vmm_is_user_accessible(buf + (max - 1) * 32)) return -EFAULT;
+    if (max > 4096) return -EINVAL;   /* 防 max*32 回绕 / 超长写入 */
+    if (path && !user_str_ok(path, SYSCALL_STR_MAX)) return -EFAULT;
+    if (!user_range_ok(buf, max * 32u)) return -EFAULT;
 
     const char* p = path ? (const char*)path : NULL;
     /* /dev 虚拟目录：大小写不敏感匹配 → 枚举设备 */
@@ -614,7 +642,8 @@ static int sys_usb_info(void) {
 static int sys_mount(uint32_t dev_name, uint32_t point) {
     if (!current_task || current_task->euid != 0) return -EPERM;   /* 仅 root 可挂载 */
     if (!dev_name || !point) return -EINVAL;
-    if (!vmm_is_user_accessible(dev_name) || !vmm_is_user_accessible(point)) return -EFAULT;
+    if (!user_str_ok(dev_name, SYSCALL_STR_MAX) ||
+        !user_str_ok(point, SYSCALL_STR_MAX)) return -EFAULT;
     return vfs_mount((const char*)point, (const char*)dev_name);
 }
 
@@ -622,7 +651,7 @@ static int sys_mount(uint32_t dev_name, uint32_t point) {
 static int sys_umount(uint32_t point) {
     if (!current_task || current_task->euid != 0) return -EPERM;   /* 仅 root 可卸载 */
     if (!point) return -EINVAL;
-    if (!vmm_is_user_accessible(point)) return -EFAULT;
+    if (!user_str_ok(point, SYSCALL_STR_MAX)) return -EFAULT;
     return vfs_umount((const char*)point);
 }
 

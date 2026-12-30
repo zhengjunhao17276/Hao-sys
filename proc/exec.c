@@ -151,8 +151,15 @@ task_t* task_spawn_program(const char* vfs_path) {
     }
 
     uint32_t loaded = fat_load_file(fs, &entry, (void*)LOAD_TMP_VIRT, entry.file_size);
-    for (uint32_t i = file_pages; i < code_pages; i++)   /* .bss 清零 */
-        memset((void*)(LOAD_TMP_VIRT + i * 0x1000), 0, 0x1000);
+    /* ⚠️ .bss 清零必须从「文件末尾字节」开始，而不是从 file_pages 页边界：
+     * 扁平二进制的 .bss 常常从最后一个文件页内部开始（实测 SHELL.BIN
+     * file_size=0x7188，.bss 在 0x100071a0，同属第 7 页）。只清 file_pages
+     * 起的整页会漏掉这一页尾部 → 真机上 .bss 是未初始化垃圾（QEMU 内存
+     * 开机为零才没暴露）。这里把 [file_size, code_pages*4KB) 全部清零。 */
+    uint32_t zero_from = entry.file_size;
+    uint32_t zero_to   = code_pages * 0x1000u;
+    if (zero_from < zero_to)
+        memset((void*)(LOAD_TMP_VIRT + zero_from), 0, zero_to - zero_from);
 
     for (uint32_t i = 0; i < code_pages; i++)
         vmm_unmap_page(cur, LOAD_TMP_VIRT + i * 0x1000);
